@@ -93,10 +93,10 @@ RSS 界面回归还验证正文的手动刷新确实重新请求网络。核心�
 ### iPhone Duo
 
 - iOS 27.1 起，书架、文本阅读器和原排版 EPUB 使用系统工具栏。用 Device Hub 切换外屏、内屏横向及内屏竖向，检查栏位、更多菜单和系统安全区。
-- 从 `-uiDemo -uiDemoReader` 进入演示阅读页。在同一处正文反复开关菜单、折展，检查章节和位置。用本地 EPUB 复测原排版，并在退出再进入后检查续读。
-- 半折为书本姿态时检查单列正文避开折痕，半折为桌面姿态时检查正文在上、菜单进度控件在下。分别验证系统栏返回和边缘滑动返回，包括自动阅读开启时的边缘手势。
-- `LegadoReaderTests/ReaderPagingGeometryTests` 验证视口多次缩放后仍包含原来的正文位置，返回原尺寸后恢复页码，并检查重排期间的页范围和翻页回调。
-- `LegadoReaderTests/ReaderPanelLayoutTests` 在横向折痕和下半屏遮挡区域下，检查正文与进度控件的实际布局。
+- 从 `-uiDemo -uiDemoReader` 进入演示阅读页。在线小说、TXT 和 EPUB 文本模式使用全窗口布局。外屏单栏，章名页眉按摄像头位置收窄，正文和页脚避开遮挡。内屏展开或竖折可显示双页，横折时上半屏阅读、下半屏显示进度控件。在「外观 → 阅读布局」切换自动、单栏和双栏，确认切换前读到的文字仍在当前页。用本地 EPUB 验证原排版，在退出再进入后检查续读。
+- 在同一页打开和关闭菜单时检查页码与正文位置。折展或切换布局后，即使页码因重排改变，原先读到的文字也应留在视口内。朗读期间重排，检查继续朗读时是否跳段或重复。分别验证系统栏返回和边缘滑动返回，包括自动阅读开启时的边缘手势。
+- `LegadoReaderTests/ReaderPagingGeometryTests` 验证多次调整视口后仍能定位到原文，恢复原尺寸时回到原页码，并覆盖双页进退、右页跳转和章末空白页。
+- `LegadoReaderTests/ReaderPanelLayoutTests` 在横向折痕和下半屏遮挡区域下，检查正文与进度控件的实际布局；`Tests/LegadoReaderUITests/ReaderScrollGestureTests.swift` 的 `testDuoNovelUsesWindowWidthAndKeepsThePageWhenOpeningTheMenu` 在 Duo 模拟器上运行，其他设备自动跳过。
 - 在普通 iPhone 和 iPad 上确认横栏操作。加 `-uiLegacyCompatibility` 回归旧版菜单、目录和设置。
 
 ## 演示与公开截图

@@ -189,15 +189,223 @@ final class ReaderPagingGeometryTests: XCTestCase {
         XCTAssertTrue(mask.intersection(view.bounds).contains(heading))
     }
 
+    func testSpreadPairsAdjacentPagesAndTurnsBySpreads() async throws {
+        let text = String(repeating: "完整的文字行不能被页脚遮挡，翻页后也不能只剩半行。English words 与表情🙂。\n", count: 60)
+        var ranges: [NSRange] = []
+        var currentPage = 1
+        var totalPages = 1
+        var position = 0
+        let reader = pagedReader(text: text, title: "第一章 分栏", spreadGap: 24,
+                                 spreadSecondIdentifier: "reader.spread.trailing",
+                                 ranges: Binding(get: { ranges }, set: { ranges = $0 }),
+                                 currentPage: Binding(get: { currentPage }, set: { currentPage = $0 }),
+                                 totalPages: Binding(get: { totalPages }, set: { totalPages = $0 }),
+                                 position: Binding(get: { position }, set: { position = $0 }))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 430, height: 850))
+        let host = UIHostingController(rootView: reader)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        defer { window.isHidden = true }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let view = try XCTUnwrap(findTextView(host.view))
+        let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+        defer { coordinator.invalidate() }
+
+        let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
+        XCTAssertGreaterThan(pages.count, 5)
+        XCTAssertEqual(totalPages, pages.count)
+        XCTAssertEqual(currentPage, 1)
+
+        // Each column is half the viewport minus the gap, and the text wraps
+        // inside that column so both halves hold a whole page.
+        let gap: CGFloat = 24
+        let pageWidth = (view.bounds.width - gap) / 2
+        XCTAssertEqual(view.textContainer.size.width, pageWidth - 36, accuracy: 0.5)
+        XCTAssertFalse(view.textContainer.widthTracksTextView)
+
+        let trailing = try XCTUnwrap(spreadPageView(in: view))
+        XCTAssertEqual(trailing.accessibilityIdentifier, "reader.spread.trailing")
+        XCTAssertFalse(trailing.isHidden)
+        XCTAssertEqual(trailing.frame.minX, pageWidth + gap, accuracy: 0.5)
+        XCTAssertEqual(trailing.frame.width, pageWidth, accuracy: 0.5)
+        XCTAssertEqual(trailing.frame.minY, pages[0].offset, accuracy: 0.5)
+        // Page ranges are rendered-text coordinates (they include the title
+        // prefix); the accessibility value must still be page 1's body text.
+        let prefix = coordinator.renderedPrefixLength
+        let pageOneStart = max(pages[1].characterRange.location - prefix, 0)
+        let pageOneEnd = max(NSMaxRange(pages[1].characterRange) - prefix, 0)
+        XCTAssertGreaterThan(pageOneEnd, pageOneStart)
+        XCTAssertEqual(trailing.accessibilityValue,
+                       rangeText(text, NSRange(location: pageOneStart, length: pageOneEnd - pageOneStart)))
+
+        // Page ranges stay one per physical page so bookmarks and read-aloud
+        // keep addressing them by page number.
+        XCTAssertEqual(ranges.count, pages.count)
+        XCTAssertEqual(ranges.first?.location, 0)
+        for index in pages.indices.dropLast() {
+            XCTAssertEqual(NSMaxRange(ranges[index]), ranges[index + 1].location)
+        }
+
+        coordinator.turnPage(1)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(currentPage, 3)
+        XCTAssertEqual(position, pages[2].characterRange.location - coordinator.renderedPrefixLength)
+        XCTAssertEqual(view.contentOffset.y, pages[2].offset, accuracy: 0.5)
+        XCTAssertEqual(trailing.frame.minY, pages[2].offset, accuracy: 0.5)
+        coordinator.turnPage(1)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(currentPage, 5)
+        coordinator.turnPage(-1)
+        coordinator.turnPage(-1)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(currentPage, 1)
+        XCTAssertEqual(view.contentOffset.y, pages[0].offset, accuracy: 0.5)
+    }
+
+    func testUnpairedLastPageBlanksRightColumnAndReachingEndFiresOnce() async throws {
+        let text = String(repeating: "完整的文字行不能被页脚遮挡，翻页后也不能只剩半行。English words 与表情🙂。\n", count: 24)
+        var currentPage = 1
+        var totalPages = 1
+        var endCalls = 0
+        let reader = pagedReader(text: text, title: "第一章 末页", spreadGap: 24,
+                                 currentPage: Binding(get: { currentPage }, set: { currentPage = $0 }),
+                                 totalPages: Binding(get: { totalPages }, set: { totalPages = $0 }),
+                                 onReachedEnd: { _ in endCalls += 1 })
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 430, height: 850))
+        let host = UIHostingController(rootView: reader)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        defer { window.isHidden = true }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let view = try XCTUnwrap(findTextView(host.view))
+        let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+        defer { coordinator.invalidate() }
+
+        let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
+        XCTAssertGreaterThan(pages.count, 2)
+        XCTAssertEqual(totalPages, pages.count)
+        let lastLeading = pages.count - 1 - (pages.count - 1) % 2
+        var turns = 0
+        while view.contentOffset.y < pages[lastLeading].offset - 0.5, turns < 100 {
+            coordinator.turnPage(1)
+            try await Task.sleep(nanoseconds: 10_000_000)
+            turns += 1
+        }
+        XCTAssertEqual(currentPage, lastLeading + 1)
+        XCTAssertEqual(endCalls, 0)
+        let settled = view.contentOffset.y
+
+        // An odd physical page count leaves the right column empty on the last
+        // spread instead of pulling the next chapter into view.
+        let trailing = try XCTUnwrap(spreadPageView(in: view))
+        XCTAssertEqual(trailing.isHidden, pages.count % 2 == 1)
+
+        coordinator.turnPage(1)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(endCalls, 1)
+        XCTAssertEqual(view.contentOffset.y, settled, accuracy: 0.5)
+        XCTAssertEqual(currentPage, lastLeading + 1)
+
+        coordinator.turnPage(-1)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(currentPage, max(lastLeading - 1, 1))
+        XCTAssertEqual(view.contentOffset.y, pages[lastLeading - 2 < 0 ? 0 : lastLeading - 2].offset, accuracy: 0.5)
+    }
+
+    func testJumpIntoVisibleRightPageKeepsAnchorAcrossReflow() async throws {
+        let text = String(repeating: "完整的文字行不能被页脚遮挡，翻页后也不能只剩半行。English words 与表情🙂。\n", count: 60)
+        var currentPage = 1
+        var totalPages = 1
+        var reader = pagedReader(text: text, title: "第一章 跳转", spreadGap: 24,
+                                 currentPage: Binding(get: { currentPage }, set: { currentPage = $0 }),
+                                 totalPages: Binding(get: { totalPages }, set: { totalPages = $0 }))
+        let host = UIHostingController(rootView: reader)
+        let container = UIViewController()
+        container.addChild(host)
+        container.view.addSubview(host.view)
+        host.didMove(toParent: container)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 430, height: 850))
+        window.rootViewController = container
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        func resize(to size: CGSize) async throws {
+            host.view.frame = CGRect(origin: .zero, size: size)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+
+        let original = CGSize(width: 430, height: 850)
+        try await resize(to: original)
+        let view = try XCTUnwrap(findTextView(host.view))
+        let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+        defer { coordinator.invalidate() }
+        let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
+        XCTAssertGreaterThan(pages.count, 4)
+        XCTAssertEqual(currentPage, 1)
+
+        // Jumping to a character that the visible right column already shows
+        // must not flip the spread, but the anchor has to follow the request.
+        let target = pages[1].characterRange.location - coordinator.renderedPrefixLength
+        coordinator.scroll(to: target, in: view)
+        coordinator.restorePendingPage(in: view)
+        XCTAssertEqual(view.contentOffset.y, pages[0].offset, accuracy: 0.5)
+        XCTAssertEqual(currentPage, 1)
+
+        try await resize(to: CGSize(width: 300, height: 700))
+        let repaged = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
+        let rendered = target + coordinator.renderedPrefixLength
+        let resolved = try XCTUnwrap(repaged.firstIndex { NSLocationInRange(rendered, $0.characterRange) })
+        let leading = resolved - resolved % 2
+        XCTAssertEqual(view.contentOffset.y, repaged[leading].offset, accuracy: 0.5)
+        XCTAssertEqual(currentPage, leading + 1)
+        XCTAssertTrue(NSLocationInRange(rendered, repaged[leading].characterRange)
+            || NSLocationInRange(rendered, repaged[min(leading + 1, repaged.count - 1)].characterRange))
+
+        reader.spreadGap = nil
+        host.rootView = reader
+        try await resize(to: original)
+        let singlePages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
+        let singleIndex = try XCTUnwrap(singlePages.firstIndex { NSLocationInRange(rendered, $0.characterRange) })
+        XCTAssertEqual(currentPage, singleIndex + 1)
+        XCTAssertEqual(view.contentOffset.y, singlePages[singleIndex].offset, accuracy: 0.5)
+
+        reader.spreadGap = 24
+        host.rootView = reader
+        try await resize(to: original)
+        XCTAssertEqual(currentPage, 1)
+        XCTAssertEqual(view.contentOffset.y, pages[0].offset, accuracy: 0.5)
+    }
+
+    private func rangeText(_ text: String, _ range: NSRange) -> String? {
+        let start = min(range.location, text.utf16.count)
+        let length = max(min(range.length, text.utf16.count - start), 0)
+        return Range(NSRange(location: start, length: length), in: text).map { String(text[$0]) }
+    }
+
+    private func spreadPageView(in view: UIView) -> UIView? {
+        if let identifier = view.accessibilityIdentifier, identifier.hasPrefix("reader."),
+           identifier.contains("spread") {
+            return view
+        }
+        return view.subviews.lazy.compactMap(spreadPageView).first
+    }
+
     private func findTextView(_ view: UIView) -> UITextView? {
         (view as? UITextView) ?? view.subviews.lazy.compactMap(findTextView).first
     }
 
     private func pagedReader(text: String, title: String, animation: Int = 4,
+                             spreadGap: CGFloat? = nil,
+                             spreadSecondIdentifier: String? = nil,
                              ranges: Binding<[NSRange]> = .constant([]),
                              currentPage: Binding<Int> = .constant(1),
                              totalPages: Binding<Int> = .constant(1),
                              position: Binding<Int> = .constant(0),
+                             onReachedEnd: @escaping (Int) -> Void = { _ in },
                              onPageChanged: @escaping () -> Void = {}) -> ReaderTextView {
         ReaderTextView(
             text: text, title: title, previousTitle: nil, previousText: "", isPreviousReady: false,
@@ -212,9 +420,10 @@ final class ReaderPagingGeometryTests: XCTestCase {
             currentPage: currentPage,
             totalPages: totalPages, isAutoReading: false,
             isAutoReadPaused: false, isLoadingNextChapter: false, secondsPerScreen: 10,
-            onReachedEnd: { _ in }, onReachedStart: { _ in }, onEnteredPrevious: { _ in },
+            onReachedEnd: onReachedEnd, onReachedStart: { _ in }, onEnteredPrevious: { _ in },
             onEnteredContinuation: { _ in }, onDeferredRender: {}, onCancelNextLoading: {},
-            onPageChanged: onPageChanged, onTapAction: { _ in })
+            onPageChanged: onPageChanged, onTapAction: { _ in },
+            spreadGap: spreadGap, spreadSecondIdentifier: spreadSecondIdentifier)
     }
 }
 

@@ -30,6 +30,7 @@ struct ReaderView: View {
     @State private var illustrationChapter: BookChapter?
     @State private var isAutoReading = false
     @State private var showsReaderMenu = false
+    @State private var isDuoNovelWindow = false
     @State private var followsSystemBrightness = true
     @State private var readerBrightness = Double(UIScreen.main.brightness)
     @State private var brightnessBeforeReading = Double(UIScreen.main.brightness)
@@ -46,7 +47,7 @@ struct ReaderView: View {
     @State private var contentSearchQuery = ""
     @State private var readerPosition = 0
     @State private var readerPageRanges: [NSRange] = []
-    @State private var speechPageIndex = 0
+    @State private var speechPageEnd = 0
     @State private var currentPage = 1
     @State private var totalPages = 1
     @State private var readerRenderRevision = 0
@@ -96,6 +97,8 @@ struct ReaderView: View {
     @AppStorage("tipFooterRight") private var tipFooterRight = 6
     @AppStorage("headerMode") private var headerMode = 0
     @AppStorage("footerMode") private var footerMode = 0
+    @AppStorage("duoNovelPageMode") private var duoNovelPageMode: DuoNovelPageMode = .automatic
+    @ScaledMetric(relativeTo: .caption) private var duoHeadingHeight = 16.0
     @AppStorage("readerTheme") private var theme = "wechat"
     @AppStorage("readerPreviousDayTheme") private var previousDayTheme = "wechat"
     @AppStorage("autoReadSpeed") private var autoReadSpeed = 10
@@ -237,7 +240,7 @@ struct ReaderView: View {
             ReaderInteractivePopEnabler(orientation: screenOrientation)
                 .frame(width: 0, height: 0)
         }
-        .statusBarHidden(hideStatusBar)
+        .statusBarHidden(hideStatusBar || (isDuoNovelWindow && !model.hasImageContent && !showsReaderMenu))
         .readingHomeIndicatorHidden(hideHomeIndicator)
         .animation(.easeOut(duration: 0.22), value: showsReaderMenu)
         .alert("阅读设置未保存", isPresented: readerSettingErrorPresented(inSettings: false)) {
@@ -453,29 +456,30 @@ struct ReaderView: View {
 
     @ViewBuilder private var readerChrome: some View {
         if #available(iOS 27.1, *), !ReadingCompatibility.usesLegacyUI {
-            readerCanvas
-                .readerWindowLayout(showsControls: showsReaderMenu) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 4) {
-                            Text(model.title).lineLimit(1)
-                            if model.loadedFromCache {
-                                Image(systemName: "arrow.down.circle")
-                                    .accessibilityLabel("已缓存")
+            Group {
+                if model.hasImageContent {
+                    readerCanvas.readerWindowLayout(showsControls: showsReaderMenu) { readerProgressPanel }
+                } else {
+                    DuoNovelReaderWindow(mode: duoNovelPageMode, allowsSpread: pageAnimation != 3,
+                                         minimumPageWidth: duoMinimumPageWidth, showsControls: showsReaderMenu,
+                                         onDuoChanged: { isDuoNovelWindow = $0 }) { layout in
+                        if let layout {
+                            ZStack {
+                                readerContent(duoLayout: layout)
+                                readerMenuDismissOverlay
                             }
+                        } else {
+                            readerCanvas
                         }
-                        .font(.caption)
-                        readerChapterControls
+                    } controls: {
+                        readerProgressPanel
                     }
-                    .foregroundStyle(readerChromeTint)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(readerChromeBackground)
                 }
-                .navigationTitle(book.name)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar { nativeReaderToolbar }
-                .toolbarVisibility(showsReaderMenu ? .visible : .hidden, for: .navigationBar)
+            }
+            .navigationTitle(book.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { nativeReaderToolbar }
+            .toolbarVisibility(showsReaderMenu ? .visible : .hidden, for: .navigationBar)
         } else {
             readerCanvas
                 .overlay(alignment: .top) {
@@ -493,9 +497,32 @@ struct ReaderView: View {
         }
     }
 
+    private var readerProgressPanel: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                Text(model.title).lineLimit(1)
+                if model.loadedFromCache {
+                    Image(systemName: "arrow.down.circle").accessibilityLabel("已缓存")
+                }
+            }
+            .font(.caption)
+            readerChapterControls
+        }
+        .foregroundStyle(readerChromeTint)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(readerChromeBackground)
+    }
+
+    private var duoMinimumPageWidth: CGFloat {
+        let comfortableWidth = duoNovelPageMode == .automatic ? max(260, fontSize * 9) : max(200, fontSize * 5)
+        return max(comfortableWidth, paddingLeft + paddingRight + fontSize * 4)
+    }
+
     private var readerCanvas: some View {
         ZStack {
-            readerContent
+            readerContent()
             readerMenuDismissOverlay
         }
     }
@@ -517,7 +544,7 @@ struct ReaderView: View {
         model.content.isEmpty && !model.hasLoadedCurrentChapter
     }
 
-    @ViewBuilder private var readerContent: some View {
+    @ViewBuilder private func readerContent(duoLayout: DuoNovelPageLayout? = nil) -> some View {
         if pageAnimation != 3, model.content.isEmpty && model.hasLoadedCurrentChapter {
             VStack(spacing: 18) {
                 Image(systemName: "text.page.slash").font(.largeTitle)
@@ -535,14 +562,19 @@ struct ReaderView: View {
             .background(backgroundColor.ignoresSafeArea())
         } else {
             VStack(spacing: 0) {
-                if headerVisible { readerTipBar(isHeader: true) }
-                readerSurface
+                if let duoLayout {
+                    duoReaderHeader(duoLayout)
+                } else if headerVisible {
+                    readerTipBar(isHeader: true)
+                }
+                readerSurface(spreadGap: duoLayout?.spreadGap)
                     .transaction { $0.animation = nil }
                     .allowsHitTesting(!waitingForChapter)
                     .accessibilityHidden(waitingForChapter)
-                readerFooter
+                readerFooter(spreadGap: duoLayout?.spreadGap)
+                if let duoLayout { Color.clear.frame(height: duoLayout.footerInset).accessibilityHidden(true) }
             }
-            .frame(maxWidth: readingColumnMaxWidth)
+            .frame(maxWidth: duoLayout == nil ? readingColumnMaxWidth : .infinity)
             .frame(maxWidth: .infinity)
             .overlay {
                 if waitingForChapter, model.isWaitingForSource || model.onlineSourceID == nil {
@@ -567,6 +599,52 @@ struct ReaderView: View {
                 }
             }
         }
+    }
+
+    private func duoReaderHeader(_ layout: DuoNovelPageLayout) -> some View {
+        let showsHeading = headerMode != 2
+        let headingHeight = showsHeading ? duoHeadingHeight : 0
+        let bandHeight = layout.topInset(minimum: showsHeading ? headingHeight + headerPaddingTop + headerPaddingBottom : 0)
+        let y = max(0, bandHeight - headingHeight - headerPaddingBottom)
+        return ZStack(alignment: .topLeading) {
+            if showsHeading {
+                duoHeading(layout, page: 0, y: y, height: headingHeight,
+                           title: layout.spreadGap == nil ? model.title : book.name)
+                if layout.spreadGap != nil {
+                    duoHeading(layout, page: 1, y: y, height: headingHeight, title: model.title)
+                }
+            }
+        }
+        .frame(width: layout.reading.width, height: bandHeight)
+        .overlay(alignment: .bottom) {
+            if showsHeading && showHeaderLine {
+                Divider().overlay(foregroundColor.opacity(0.35))
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func duoHeading(_ layout: DuoNovelPageLayout, page: Int, y: CGFloat, height: CGFloat, title: String) -> some View {
+        let width = layout.headingWidth(page: page, y: y, height: height, left: headerPaddingLeft, right: headerPaddingRight)
+        let customized = layout.spreadGap == nil && (tipHeaderLeft != 2 || tipHeaderMiddle != 0 || tipHeaderRight != 3)
+        return Group {
+            if customized {
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    readerTipRow([tipHeaderLeft, tipHeaderMiddle, tipHeaderRight], date: context.date,
+                                 showDivider: false, isHeader: true, horizontalPadding: false)
+                }
+            } else {
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(foregroundColor.opacity(0.75))
+                    .lineLimit(1)
+                    .accessibilityIdentifier("reader.duoHeading.\(page)")
+            }
+        }
+        .frame(width: width, height: height)
+        .clipped()
+        .position(x: layout.pageWidth / 2 + CGFloat(page) * (layout.pageWidth + (layout.spreadGap ?? 0)),
+                  y: y + height / 2)
     }
 
     private var readerRecoveryActions: some View {
@@ -608,26 +686,28 @@ struct ReaderView: View {
         chapterCommentsTarget = target
     }
 
-    @ViewBuilder private var readerFooter: some View {
-        if pageAnimation != 3, model.commentsTarget(at: model.currentIndex) != nil {
-            // A changing footer height would repaginate the text precisely when the last page appears.
+    @ViewBuilder private func readerFooter(spreadGap: CGFloat?) -> some View {
+        let showsComments = pageAnimation != 3 && model.commentsTarget(at: model.currentIndex) != nil
+        if let spreadGap {
+            if footerVisible || showsComments {
+                HStack(spacing: 0) {
+                    spreadFolio(currentPage, visible: footerVisible)
+                    Color.clear.frame(width: spreadGap, height: 0).accessibilityHidden(true)
+                    spreadFolio(currentPage + 1, visible: footerVisible && currentPage < totalPages)
+                }
+                .overlay(alignment: .trailing) {
+                    if showsComments && !readerPageRanges.isEmpty && currentPage + 1 >= totalPages {
+                        chapterEndCommentsButton
+                    }
+                }
+                .frame(minHeight: showsComments ? 44 : nil)
+            }
+        } else if showsComments {
+            // Keep a stable footer when the last page adds the chapter comments button.
             HStack(spacing: 0) {
                 if footerVisible { readerTipBar(isHeader: false) }
                 Spacer(minLength: 0)
-                if !readerPageRanges.isEmpty, currentPage == totalPages {
-                    Button {
-                        openChapterComments(at: model.currentIndex)
-                    } label: {
-                        Label("本章评论", systemImage: "text.bubble")
-                            .font(.subheadline)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 44)
-                    }
-                    .foregroundStyle(foregroundColor)
-                    .accessibilityIdentifier("reader.chapterEndComments")
-                }
+                if !readerPageRanges.isEmpty, currentPage == totalPages { chapterEndCommentsButton }
             }
             .frame(minHeight: 44)
         } else if footerVisible {
@@ -635,7 +715,32 @@ struct ReaderView: View {
         }
     }
 
-    @ViewBuilder private var readerSurface: some View {
+    private func spreadFolio(_ page: Int, visible: Bool) -> some View {
+        Text(visible ? "\(page)/\(totalPages)" : "")
+            .font(.system(size: 12).monospacedDigit())
+            .foregroundStyle(foregroundColor.opacity(0.75))
+            .frame(maxWidth: .infinity)
+            .padding(.top, footerPaddingTop)
+            .padding(.bottom, footerPaddingBottom)
+            .accessibilityHidden(!visible)
+    }
+
+    private var chapterEndCommentsButton: some View {
+        Button {
+            openChapterComments(at: model.currentIndex)
+        } label: {
+            Label("本章评论", systemImage: "text.bubble")
+                .font(.subheadline)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+        }
+        .foregroundStyle(foregroundColor)
+        .accessibilityIdentifier("reader.chapterEndComments")
+    }
+
+    @ViewBuilder private func readerSurface(spreadGap: CGFloat?) -> some View {
         if model.hasImageContent, let chapter = model.currentChapter {
             VStack(spacing: 0) {
                 ReaderComicView(blocks: model.imageBlocks, source: model.imageSource, book: model.book, chapter: chapter,
@@ -686,12 +791,14 @@ struct ReaderView: View {
                 onOpenComments: openChapterComments
             )
         } else {
-            readerTextConfiguration
+            makeReaderTextConfiguration(spreadGap: spreadGap)
         }
     }
 
-    private var readerTextConfiguration: ReaderTextView {
-        ReaderTextView(
+    private var readerTextConfiguration: ReaderTextView { makeReaderTextConfiguration(spreadGap: nil) }
+
+    private func makeReaderTextConfiguration(spreadGap: CGFloat?) -> ReaderTextView {
+        var configuration = ReaderTextView(
             text: readerDisplayText,
             title: model.title,
             previousTitle: pageAnimation == 3 ? model.previousTitle : nil,
@@ -791,6 +898,8 @@ struct ReaderView: View {
             holdsDisplayedPage: waitingForChapter,
             chapterGeneration: model.displayedChapterGeneration
         )
+        configuration.spreadGap = spreadGap
+        return configuration
     }
 
     @ViewBuilder private var readerMenuDismissOverlay: some View {
@@ -884,7 +993,8 @@ struct ReaderView: View {
         .allowsHitTesting(false)
     }
 
-    private func readerTipRow(_ values: [Int], date: Date, showDivider: Bool, isHeader: Bool) -> some View {
+    private func readerTipRow(_ values: [Int], date: Date, showDivider: Bool, isHeader: Bool,
+                              horizontalPadding: Bool = true) -> some View {
         HStack(spacing: 8) {
             Text(readerTipText(values[0], date: date))
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -896,8 +1006,8 @@ struct ReaderView: View {
         .font(.system(size: 12))
         .foregroundStyle(foregroundColor)
         .lineLimit(1)
-        .padding(.leading, isHeader ? headerPaddingLeft : footerPaddingLeft)
-        .padding(.trailing, isHeader ? headerPaddingRight : footerPaddingRight)
+        .padding(.leading, horizontalPadding ? (isHeader ? headerPaddingLeft : footerPaddingLeft) : 0)
+        .padding(.trailing, horizontalPadding ? (isHeader ? headerPaddingRight : footerPaddingRight) : 0)
         .overlay(alignment: .bottom) {
             if showDivider { Divider().overlay(foregroundColor.opacity(0.35)) }
         }
@@ -1359,6 +1469,21 @@ struct ReaderView: View {
                         readerChoiceChip("宽松", selected: lineSpacing >= 18) { lineSpacing = 22 }
                     }
                     Toggle("两端对齐", isOn: $fullJustify)
+                }
+
+                if isDuoNovelWindow && !model.hasImageContent {
+                    Section("阅读布局") {
+                        Picker("单双栏", selection: $duoNovelPageMode) {
+                            ForEach(DuoNovelPageMode.allCases, id: \.self) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .accessibilityIdentifier("reader.duoPageMode")
+                        Text(pageAnimation == 3 ? "连续滚动使用单栏。" : "外屏和空间不足时使用单栏。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Section("阅读背景") {
@@ -2153,7 +2278,6 @@ struct ReaderView: View {
             }
             let pageIndex = readerPageRanges.firstIndex { readerPosition < NSMaxRange($0) }
                 ?? max(readerPageRanges.count - 1, 0)
-            speechPageIndex = pageIndex
             speakPage(at: pageIndex, from: readerPosition)
             return
         }
@@ -2182,6 +2306,7 @@ struct ReaderView: View {
         let range = readerPageRanges[index]
         let start = min(max(position ?? range.location, range.location), NSMaxRange(range))
         let pageRange = NSRange(location: start, length: max(NSMaxRange(range) - start, 0))
+        speechPageEnd = NSMaxRange(range)
         guard pageRange.length > 0 else {
             continueSpeechToNextPage()
             return
@@ -2200,20 +2325,14 @@ struct ReaderView: View {
     }
 
     private func continueSpeechToNextPage() {
-        guard readAloudByPage, readerPageRanges.indices.contains(speechPageIndex) else {
+        let position = speechPageEnd
+        readerPosition = position
+        guard let pageIndex = readerPageRanges.firstIndex(where: { position < NSMaxRange($0) }) else {
             continueSpeechToNextChapter()
             return
         }
-        readerPosition = NSMaxRange(readerPageRanges[speechPageIndex])
-        guard readerPageRanges.indices.contains(speechPageIndex + 1) else {
-            continueSpeechToNextChapter()
-            return
-        }
-        speechPageIndex += 1
-        let nextPosition = readerPageRanges[speechPageIndex].location
-        readerPosition = nextPosition
-        readerJumpPosition = nextPosition
-        speakPage(at: speechPageIndex)
+        readerJumpPosition = position
+        speakPage(at: pageIndex, from: position)
     }
 
     private func prefetchNextChapterSpeech(engine: HttpTTS) {

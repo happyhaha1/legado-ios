@@ -501,6 +501,97 @@ final class ReaderScrollGestureTests: XCTestCase {
         XCTAssertFalse(reader.exists)
     }
 
+    func testDuoNovelUsesWindowWidthAndKeepsThePageWhenOpeningTheMenu() throws {
+        guard #available(iOS 27.1, *) else { throw XCTSkip("Requires iPhone Duo") }
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoReader", "-uiScrollRegression", "-pageAnim", "0",
+                               "-themeMode", "1", "-textSize", "36", "-headerMode", "0", "-footerMode", "0",
+                               "-tipHeaderLeft", "2", "-tipHeaderMiddle", "0", "-tipHeaderRight", "3"]
+        app.launch()
+        let reader = app.textViews["reader.text"]
+        XCTAssertTrue(reader.waitForExistence(timeout: 20))
+        let frame = app.frame
+        guard (465...467).contains(min(frame.width, frame.height)) ||
+                (668...670).contains(min(frame.width, frame.height)) else { throw XCTSkip("Run on iPhone Duo") }
+        let heading = app.staticTexts["reader.duoHeading.0"]
+        XCTAssertTrue(heading.waitForExistence(timeout: 5))
+        let rightHeading = app.staticTexts["reader.duoHeading.1"]
+        let initial = reader.frame
+        let title = heading.label
+        let spread = rightHeading.exists
+        let chapterTitle = spread ? rightHeading.label : title
+        let inner = abs(min(frame.width, frame.height) - 669) < 2
+        let expectsSpread = inner && initial.width > 900
+        XCTAssertEqual(spread, expectsSpread, "竖折内屏使用双栏，横折和外屏使用单栏")
+        print("[DuoNovel] window=\(frame) text=\(initial) heading=\(heading.frame) spread=\(spread)")
+        let windowWidth = expectsSpread ? max(frame.width, frame.height) : frame.width
+        XCTAssertGreaterThan(initial.width, windowWidth - 12)
+        if expectsSpread {
+            XCTAssertLessThanOrEqual(initial.width, windowWidth)
+            XCTAssertGreaterThan(initial.height, min(frame.height, frame.width) - 100)
+        }
+        XCTAssertLessThanOrEqual(heading.frame.maxY, initial.minY + 1)
+        XCTAssertFalse(title.isEmpty)
+        attachScreenshot(app)
+        if spread {
+            let trailingPage = app.descendants(matching: .any)["reader.text.spread.second"].firstMatch
+            XCTAssertTrue(trailingPage.waitForExistence(timeout: 5))
+            XCTAssertGreaterThan(trailingPage.frame.minX, initial.midX)
+            let firstFolio = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "1/[0-9]+")).firstMatch
+            let secondFolio = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "2/[0-9]+")).firstMatch
+            XCTAssertTrue(firstFolio.exists)
+            XCTAssertTrue(secondFolio.exists)
+            reader.swipeLeft()
+            let thirdFolio = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "3/[0-9]+")).firstMatch
+            XCTAssertTrue(thirdFolio.waitForExistence(timeout: 5))
+            XCTAssertEqual(rightHeading.label, chapterTitle)
+        }
+
+        func tapMenu(inSpread: Bool) {
+            reader.coordinate(withNormalizedOffset: CGVector(dx: inSpread ? 0.25 : 0.5, dy: 0.5)).tap()
+        }
+        tapMenu(inSpread: spread)
+        XCTAssertTrue(app.buttons["reader.back"].waitForExistence(timeout: 5))
+        let slider = app.sliders["reader.chapterSlider"]
+        XCTAssertTrue(slider.isHittable)
+        if initial.maxY < frame.height * 0.6 {
+            XCTAssertGreaterThan(slider.frame.minY, frame.midY)
+        }
+        XCTAssertEqual(reader.frame, initial)
+        XCTAssertEqual(heading.label, title)
+        attachScreenshot(app)
+        tapMenu(inSpread: spread)
+        let menuDismissed = NSPredicate(format: "exists == false")
+        expectation(for: menuDismissed, evaluatedWith: app.buttons["reader.back"])
+        waitForExpectations(timeout: 5)
+        XCTAssertEqual(reader.frame, initial)
+        XCTAssertEqual(rightHeading.exists, spread)
+        if spread {
+            tapMenu(inSpread: true)
+            func selectLayout(_ title: String) {
+                let appearance = app.buttons["外观"]
+                if !appearance.isHittable { app.openReadingOverflow() }
+                XCTAssertTrue(appearance.waitForExistence(timeout: 5))
+                appearance.tap()
+                let option = app.segmentedControls["reader.duoPageMode"].buttons[title]
+                for _ in 0..<3 where !option.isHittable { app.swipeUp() }
+                XCTAssertTrue(option.isHittable)
+                option.tap()
+                app.buttons["完成"].tap()
+            }
+            selectLayout("单栏")
+            let singlePage = NSPredicate(format: "exists == false")
+            expectation(for: singlePage, evaluatedWith: rightHeading)
+            waitForExpectations(timeout: 5)
+            XCTAssertEqual(heading.label, chapterTitle)
+
+            tapMenu(inSpread: false)
+            selectLayout("自动")
+            XCTAssertTrue(rightHeading.waitForExistence(timeout: 5))
+        }
+    }
+
     func testLegacyReadingChapterNavigationDirectorySearchAndPhotoPicker() throws {
         try exerciseChapterNavigationAndSettings(usesLegacyUI: true)
     }
