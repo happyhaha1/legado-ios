@@ -2,7 +2,7 @@
 
 ## 环境
 
-- macOS；支持 Swift 6 的 Xcode，当前开发环境为 Xcode 26.1。
+- macOS；使用 Xcode 27.2 构建 iPhone Duo 适配，包含 iOS 27.2 SDK。
 - App 最低 iOS 15.0；核心包也可在 macOS 14+ 测试。
 - Swift Package Manager 依赖由 `Package.resolved` 锁定，初次解析需要网络。
 - 运行脚本需 Python 3 和 `rg`（ripgrep）。
@@ -89,6 +89,15 @@ RSS 界面回归还验证正文的手动刷新确实重新请求网络。核心�
 最低部署版本为 iOS 15.0。`App/Compatibility.swift` 为导航、分享、照片选择和弹窗提供兼容实现；新增系统 API 时需保留最低版本路径。调试构建可用 `-uiLegacyCompatibility` 启动参数在新系统上执行旧版界面分支，对应回归位于 `Tests/LegadoReaderUITests/`。这些测试不能替代 iOS 15 真机或模拟器实测。
 
 搜索调度与缓存回归见 `Tests/LegadoCoreTests/SearchPerformanceTests.swift`，包括复杂书源限流和普通书源的及时执行；这些测试验证行为，不提供真实网络速度排名。
+
+### iPhone Duo
+
+- iOS 27.1 起，书架、文本阅读器和原排版 EPUB 使用系统工具栏。用 Device Hub 切换外屏、内屏横向及内屏竖向，检查栏位、更多菜单和系统安全区。
+- 从 `-uiDemo -uiDemoReader` 进入演示阅读页。在同一处正文反复开关菜单、折展，检查章节和位置。用本地 EPUB 复测原排版，并在退出再进入后检查续读。
+- 半折为书本姿态时检查单列正文避开折痕，半折为桌面姿态时检查正文在上、菜单进度控件在下。分别验证系统栏返回和边缘滑动返回，包括自动阅读开启时的边缘手势。
+- `LegadoReaderTests/ReaderPagingGeometryTests` 验证视口多次缩放后仍包含原来的正文位置，返回原尺寸后恢复页码，并检查重排期间的页范围和翻页回调。
+- `LegadoReaderTests/ReaderPanelLayoutTests` 在横向折痕和下半屏遮挡区域下，检查正文与进度控件的实际布局。
+- 在普通 iPhone 和 iPad 上确认横栏操作。加 `-uiLegacyCompatibility` 回归旧版菜单、目录和设置。
 
 ## 演示与公开截图
 

@@ -46,6 +46,7 @@ final class ReaderScrollGestureTests: XCTestCase {
             let reader = mode == "3" ? app.collectionViews["reader.continuous"] : app.textViews["reader.text"]
             XCTAssertTrue(reader.waitForExistence(timeout: 20))
             reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
+            if #available(iOS 27.1, *) { app.openReadingOverflow() }
             XCTAssertTrue(app.buttons["设置"].waitForExistence(timeout: 5))
             app.buttons["设置"].tap()
             let toggle = app.switches["readerResegmentToggle"]
@@ -62,6 +63,7 @@ final class ReaderScrollGestureTests: XCTestCase {
             app.buttons["完成"].tap()
             XCTAssertTrue(reader.waitForExistence(timeout: 10))
             reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
+            if #available(iOS 27.1, *) { app.openReadingOverflow() }
             XCTAssertTrue(app.buttons["设置"].waitForExistence(timeout: 5))
             app.buttons["设置"].tap()
             XCTAssertTrue(toggle.waitForExistence(timeout: 5))
@@ -258,7 +260,7 @@ final class ReaderScrollGestureTests: XCTestCase {
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(bookmark.waitForExistence(timeout: 5))
         XCTAssertEqual(bookmark.value as? String, "已添加")
-        app.buttons["更多"].tap()
+        app.openReadingOverflow()
         app.buttons["书签列表"].tap()
         XCTAssertTrue(app.navigationBars["书签"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["第一章 · 雨夜"].firstMatch.exists)
@@ -314,6 +316,7 @@ final class ReaderScrollGestureTests: XCTestCase {
             } else {
                 app.buttons["reader.failureMenu"].tap()
             }
+            if #available(iOS 27.1, *) { app.openReadingOverflow() }
             let changeSource = app.buttons["reader.changeSource"]
             XCTAssertTrue(changeSource.waitForExistence(timeout: 5))
             changeSource.tap()
@@ -462,6 +465,42 @@ final class ReaderScrollGestureTests: XCTestCase {
         try exerciseChapterNavigationAndSettings(usesLegacyUI: false)
     }
 
+    func testNativeReaderReturnsWithToolbarAndEdgeGestureDuringAutoReading() throws {
+        guard #available(iOS 27.1, *) else { throw XCTSkip("Requires the native reader toolbar") }
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoReader", "-pageAnim", "0", "-themeMode", "1"]
+        let reader = app.textViews["reader.text"]
+        let center = reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let back = app.buttons["reader.back"]
+        let shelf = app.buttons["bookshelf.continue"]
+
+        app.launch()
+        XCTAssertTrue(reader.waitForExistence(timeout: 20))
+        center.tap()
+        XCTAssertTrue(back.waitForExistence(timeout: 5))
+        back.tap()
+        XCTAssertTrue(shelf.waitForExistence(timeout: 10))
+
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(reader.waitForExistence(timeout: 20))
+        center.tap()
+        app.openReadingOverflow()
+        app.buttons["自动阅读"].tap()
+        let startAutoRead = app.buttons["开始自动阅读"]
+        XCTAssertTrue(startAutoRead.waitForExistence(timeout: 5))
+        startAutoRead.tap()
+        XCTAssertTrue(reader.waitForExistence(timeout: 5))
+
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5))
+            .withOffset(CGVector(dx: 2, dy: 0))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0.5))
+        start.press(forDuration: 0.04, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(shelf.waitForExistence(timeout: 10))
+        XCTAssertFalse(reader.exists)
+    }
+
     func testLegacyReadingChapterNavigationDirectorySearchAndPhotoPicker() throws {
         try exerciseChapterNavigationAndSettings(usesLegacyUI: true)
     }
@@ -506,7 +545,7 @@ final class ReaderScrollGestureTests: XCTestCase {
         showMenu()
         XCTAssertFalse(app.buttons["下一章"].isEnabled)
 
-        app.buttons["更多"].tap()
+        app.openReadingOverflow()
         app.buttons["搜索正文"].tap()
         XCTAssertTrue(app.navigationBars["正文搜索"].waitForExistence(timeout: 5))
         let contentSearch = app.searchFields["搜索本章"]
@@ -519,7 +558,7 @@ final class ReaderScrollGestureTests: XCTestCase {
 
         showMenu()
         app.buttons["书签"].tap()
-        app.buttons["更多"].tap()
+        app.openReadingOverflow()
         app.buttons["书签列表"].tap()
         XCTAssertTrue(app.navigationBars["书签"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["第五章 · 天明"].firstMatch.waitForExistence(timeout: 5))
@@ -529,14 +568,19 @@ final class ReaderScrollGestureTests: XCTestCase {
         app.buttons["外观"].tap()
         XCTAssertTrue(app.navigationBars["阅读样式"].waitForExistence(timeout: 5))
         if usesLegacyUI {
-            app.buttons["选择背景图片"].tap()
+            let choose = app.buttons["选择背景图片"]
+            scrollToAppearanceElement(choose, in: app)
+            choose.tap()
             let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "取消"])).firstMatch
             XCTAssertTrue(cancel.waitForExistence(timeout: 10))
             cancel.tap()
             XCTAssertTrue(app.navigationBars["阅读样式"].waitForExistence(timeout: 5))
+            let done = app.buttons["完成"]
+            for _ in 0..<4 where !done.isHittable { app.swipeDown() }
         }
         app.buttons["完成"].tap()
         showMenu()
+        if !usesLegacyUI, #available(iOS 27.1, *) { app.openReadingOverflow() }
         app.buttons["设置"].tap()
         XCTAssertTrue(app.navigationBars["阅读设置"].waitForExistence(timeout: 5))
         app.buttons["完成"].tap()
@@ -634,5 +678,18 @@ final class ReaderScrollGestureTests: XCTestCase {
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.lifetime = .keepAlways
         add(attachment)
+    }
+}
+
+extension XCUIApplication {
+    var readingOverflow: XCUIElement {
+        buttons.matching(NSPredicate(format: "identifier ENDSWITH %@ OR label IN %@",
+                                     "OverflowBarButtonItem", ["更多", "EPUB 更多"])).firstMatch
+    }
+
+    func openReadingOverflow(file: StaticString = #filePath, line: UInt = #line) {
+        let overflow = readingOverflow
+        XCTAssertTrue(overflow.waitForExistence(timeout: 5), file: file, line: line)
+        overflow.tap()
     }
 }

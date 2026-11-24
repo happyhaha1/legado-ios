@@ -124,6 +124,7 @@ struct ReaderTextView: UIViewRepresentable {
         view.onLayout = { [weak coordinator = context.coordinator] view in
             guard let coordinator, !coordinator.parent.holdsDisplayedPage, !coordinator.isApplyingContent else { return }
             coordinator.restorePendingPage(in: view)
+            coordinator.reflowViewportIfNeeded(in: view)
             coordinator.reportPage(in: view)
             coordinator.reportPageRanges(in: view)
         }
@@ -156,11 +157,7 @@ struct ReaderTextView: UIViewRepresentable {
             if !wasHoldingPage { context.coordinator.holdDisplayedPage() }
             return
         }
-        let viewportSizeChanged = view.bounds.size != .zero
-            && context.coordinator.lastViewportSize != view.bounds.size
-        if viewportSizeChanged {
-            context.coordinator.lastViewportSize = view.bounds.size
-        }
+        let viewportSizeChanged = effectiveScrollViewportChanged(in: view, coordinator: context.coordinator)
         let effectivePageAnimation = isEInkMode ? 4 : pageAnimation
         view.isSelectable = false
         view.alwaysBounceVertical = effectivePageAnimation == 3
@@ -280,6 +277,13 @@ struct ReaderTextView: UIViewRepresentable {
         }
     }
 
+    private func effectiveScrollViewportChanged(in view: UITextView, coordinator: Coordinator) -> Bool {
+        guard pageAnimation == 3, view.bounds.size != .zero,
+              coordinator.lastViewportSize != view.bounds.size else { return false }
+        coordinator.lastViewportSize = view.bounds.size
+        return true
+    }
+
     static func dismantleUIView(_ view: UITextView, coordinator: Coordinator) {
         coordinator.invalidate()
     }
@@ -300,6 +304,8 @@ struct ReaderTextView: UIViewRepresentable {
         private(set) var pendingPagePosition: Int?
         private(set) var layoutGeneration = 0
         var lastViewportSize = CGSize.zero
+        private var viewportAnchor: Int?
+        private var reflowedPage: Int?
         private var isAutoReading = false
         private var isAutoReadPaused = false
         private var secondsPerScreen = 10.0
@@ -472,6 +478,8 @@ struct ReaderTextView: UIViewRepresentable {
             guard !view.text.isEmpty else { return }
             layoutGeneration &+= 1
             if parent.pageAnimation != 3 {
+                reflowedPage = nil
+                viewportAnchor = nil
                 // Another layout pass may already be reading the visible page when
                 // this update returns. Apply the chapter position before that pass.
                 pendingPagePosition = characterPosition
@@ -521,6 +529,29 @@ struct ReaderTextView: UIViewRepresentable {
             lastViewportSize = view.bounds.size
             view.setContentOffset(CGPoint(x: 0, y: page.offset), animated: false)
             pendingPagePosition = nil
+        }
+
+        func reflowViewportIfNeeded(in view: UITextView) {
+            guard parent.pageAnimation != 3, pendingPagePosition == nil,
+                  view.bounds.width > 0, view.bounds.height > 0,
+                  lastViewportSize != view.bounds.size, !view.text.isEmpty else { return }
+            lastViewportSize = view.bounds.size
+            layoutGeneration &+= 1
+            resetAutoReadForPageChange()
+            let anchor = viewportAnchor ?? parent.readerPosition
+            viewportAnchor = anchor
+            isApplyingContent = true
+            defer { isApplyingContent = false }
+            let pages = pages(in: view)
+            guard !pages.isEmpty else { return }
+            let location = ReaderPositionResolver.renderedLocation(
+                position: anchor, prefixLength: renderedPrefixLength, renderedLength: view.textStorage.length
+            )
+            let index = anchor == 0 ? 0 : pages.firstIndex { NSLocationInRange(location, $0.characterRange) }
+                ?? pages.count - 1
+            reflowedPage = index + 1
+            lastReportedPage = index + 1
+            view.setContentOffset(CGPoint(x: 0, y: pages[index].offset), animated: false)
         }
 
         private func readingViewportHeight(for view: UITextView) -> CGFloat {
@@ -650,6 +681,7 @@ struct ReaderTextView: UIViewRepresentable {
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard !parent.holdsDisplayedPage, !isRenderingAutoPage, !isApplyingContent, pendingPagePosition == nil else { return }
             guard let view = scrollView as? UITextView, !view.text.isEmpty else { return }
+            if parent.pageAnimation != 3, lastViewportSize != view.bounds.size { return }
             if parent.isLoadingNextChapter, !didRequestLoadingCancellation {
                 let textBottom = max(
                     view.contentSize.height - view.bounds.height
@@ -678,6 +710,8 @@ struct ReaderTextView: UIViewRepresentable {
             } else if lastReportedPage == nil {
                 lastReportedPage = metrics.current
             }
+            if reflowedPage == metrics.current { return }
+            reflowedPage = nil
             let contentCharacter = contentCharacter(at: scrollView.contentOffset, in: view)
             let renderedCharacter = renderedCharacter(at: scrollView.contentOffset, in: view)
             if let previousBodyStart,
@@ -718,6 +752,7 @@ struct ReaderTextView: UIViewRepresentable {
             }
             pendingPreviousPosition = nil
             pendingContinuationPosition = nil
+            if parent.pageAnimation != 3 { viewportAnchor = contentCharacter }
             guard contentCharacter != parent.readerPosition else { return }
             let generation = layoutGeneration
             DispatchQueue.main.async { [weak self] in

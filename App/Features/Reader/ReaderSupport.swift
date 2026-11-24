@@ -187,26 +187,68 @@ private struct ReaderCommentsBrowser: UIViewControllerRepresentable {
 }
 
 struct ReaderInteractivePopEnabler: UIViewControllerRepresentable {
+    var orientation: String? = nil
+
     func makeUIViewController(context: Context) -> Controller {
-        Controller()
+        let controller = Controller()
+        controller.orientation = orientation
+        return controller
     }
 
     func updateUIViewController(_ uiViewController: Controller, context: Context) {
+        uiViewController.orientation = orientation
+        uiViewController.updateReaderOrientation()
         uiViewController.enableInteractivePopIfAvailable()
     }
 
     static func dismantleUIViewController(_ uiViewController: Controller, coordinator: Void) {
         uiViewController.restoreInteractivePopDelegate()
+        uiViewController.restoreReaderOrientation()
     }
 
     final class Controller: UIViewController {
         private weak var popGesture: UIGestureRecognizer?
         private var previousDelegate: (any UIGestureRecognizerDelegate)?
         private var releasedDelegate = false
+        var orientation: String?
+        private weak var orientationWindow: UIWindow?
+        private var hasHinge = false
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            if #available(iOS 27.1, *), orientation != nil {
+                view.addInteraction(UIHingeInteraction { [weak self] _, update in
+                    self?.hasHinge = update.hinge != nil
+                    self?.updateReaderOrientation()
+                })
+            }
+        }
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
             enableInteractivePopIfAvailable()
+            updateReaderOrientation()
+        }
+
+        func updateReaderOrientation() {
+            guard let orientation, let window = viewIfLoaded?.window else { return }
+            if orientationWindow !== window {
+                restoreReaderOrientation()
+                orientationWindow = window
+            }
+            let followsWindow: Bool
+            if #available(iOS 27.1, *) {
+                followsWindow = hasHinge || window.traitCollection.verticalBarEdge != .unspecified
+                    || !window.reservedRegions(kind: .division, options: .includeInactive).isEmpty
+            } else {
+                followsWindow = false
+            }
+            ReaderScreenOrientation.apply(followsWindow ? "0" : orientation, to: window)
+        }
+
+        func restoreReaderOrientation() {
+            if let orientationWindow { ReaderScreenOrientation.apply("0", to: orientationWindow) }
+            orientationWindow = nil
         }
 
         func enableInteractivePopIfAvailable() {
@@ -245,10 +287,88 @@ struct ReaderMenuDismissShape: Shape {
     }
 }
 
-@MainActor enum ReaderScreenOrientation {
-    static private(set) var supportedOrientations: UIInterfaceOrientationMask = .allButUpsideDown
+extension View {
+    @ViewBuilder
+    func readerWindowLayout<Controls: View>(showsControls: Bool, @ViewBuilder controls: @escaping () -> Controls) -> some View {
+        if #available(iOS 27.1, *), !ReadingCompatibility.usesLegacyUI {
+            GeometryReader { proxy in
+                ReaderPanelLayout(
+                    division: proxy.reservedRegions(kind: .division).first?.frame,
+                    occlusions: proxy.reservedRegions(kind: .occlusion).map(\.frame)
+                ) {
+                    self.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if showsControls { controls() }
+                }
+            }
+        } else {
+            self
+        }
+    }
+}
 
-    static func apply(_ value: String) {
+@available(iOS 27.1, *)
+struct ReaderPanelLayout: Layout {
+    let division: CGRect?
+    let occlusions: [CGRect]
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var reading = CGRect(origin: .zero, size: bounds.size)
+        var controlsPanel: CGRect?
+        if let division {
+            if division.height > division.width, division.minX > 0, division.maxX < reading.maxX {
+                let trailingWidth = reading.maxX - division.maxX
+                if trailingWidth > division.minX {
+                    reading.origin.x = division.maxX
+                    reading.size.width = trailingWidth
+                } else {
+                    reading.size.width = division.minX
+                }
+            } else if division.width >= division.height, division.minY > 0, division.maxY < reading.maxY {
+                controlsPanel = CGRect(x: 0, y: division.maxY, width: reading.width,
+                                       height: reading.maxY - division.maxY)
+                reading.size.height = division.minY
+            }
+        }
+        reading = avoidingOcclusions(in: reading)
+        if subviews.count == 2 {
+            let panel = controlsPanel.map(avoidingOcclusions(in:)) ?? reading
+            let height = min(panel.height, subviews[1].sizeThatFits(.init(width: panel.width, height: nil)).height)
+            subviews[1].place(at: CGPoint(x: bounds.minX + panel.minX, y: bounds.minY + panel.maxY - height),
+                              anchor: .topLeading, proposal: .init(width: panel.width, height: height))
+            if controlsPanel == nil { reading.size.height -= height }
+        }
+        subviews[0].place(at: CGPoint(x: bounds.minX + reading.minX, y: bounds.minY + reading.minY),
+                          anchor: .topLeading, proposal: .init(reading.size))
+    }
+
+    private func avoidingOcclusions(in panel: CGRect) -> CGRect {
+        occlusions.reduce(panel) { available, occlusion in
+            let overlap = available.intersection(occlusion)
+            guard !overlap.isNull, !overlap.isEmpty else { return available }
+            let candidates = [
+                CGRect(x: available.minX, y: available.minY, width: overlap.minX - available.minX, height: available.height),
+                CGRect(x: overlap.maxX, y: available.minY, width: available.maxX - overlap.maxX, height: available.height),
+                CGRect(x: available.minX, y: available.minY, width: available.width, height: overlap.minY - available.minY),
+                CGRect(x: available.minX, y: overlap.maxY, width: available.width, height: available.maxY - overlap.maxY)
+            ]
+            return candidates.max { $0.width * $0.height < $1.width * $1.height } ?? available
+        }
+    }
+}
+
+@MainActor enum ReaderScreenOrientation {
+    private static let masks = NSMapTable<UIWindow, NSNumber>.weakToStrongObjects()
+
+    static func supportedOrientations(for window: UIWindow?) -> UIInterfaceOrientationMask {
+        guard let window, let mask = masks.object(forKey: window) else { return .allButUpsideDown }
+        return UIInterfaceOrientationMask(rawValue: mask.uintValue)
+    }
+
+    static func apply(_ value: String, to window: UIWindow) {
         let mask: UIInterfaceOrientationMask = switch value {
         case "1": .portrait
         case "2": .landscape
@@ -257,19 +377,21 @@ struct ReaderMenuDismissShape: Shape {
         case "5": .landscapeLeft
         default: .allButUpsideDown
         }
-        supportedOrientations = mask
-        guard let scene = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .first(where: { $0.activationState == .foregroundActive }) else { return }
+        guard mask != supportedOrientations(for: window) else { return }
+        if mask == .allButUpsideDown {
+            masks.removeObject(forKey: window)
+        } else {
+            masks.setObject(NSNumber(value: mask.rawValue), forKey: window)
+        }
         if #available(iOS 16.0, *) {
-            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
-            scene.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            if value != "0" {
+                window.windowScene?.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+            }
         } else {
             UIViewController.attemptRotationToDeviceOrientation()
         }
     }
-
-    static func restoreApplicationDefault() { apply("0") }
 }
 
 struct ReaderChapterSlider: View {

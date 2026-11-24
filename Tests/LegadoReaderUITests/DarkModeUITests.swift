@@ -65,7 +65,8 @@ final class DarkModeUITests: XCTestCase {
         continueAfterFailure = false
         let app = launch(["-themeMode", "2"])
         XCTAssertTrue(app.tabBars.buttons["书架"].waitForExistence(timeout: 20))
-        for (tab, heading) in [("书架", "阅读，让时间有了形状"), ("发现", "下一本好书，在这里遇见"),
+        let shelfHeading = if #available(iOS 27.1, *) { "全部书籍" } else { "阅读，让时间有了形状" }
+        for (tab, heading) in [("书架", shelfHeading), ("发现", "下一本好书，在这里遇见"),
                                ("统计", "每一页，都算数"), ("我的", "按照你的方式阅读")] {
             app.tabBars.buttons[tab].tap()
             XCTAssertTrue(app.staticTexts[heading].waitForExistence(timeout: 5))
@@ -237,6 +238,7 @@ final class DarkModeUITests: XCTestCase {
         try captureDarkPage(app, name: "Night table of contents")
         app.buttons["关闭"].tap()
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        if #available(iOS 27.1, *) { app.openReadingOverflow() }
         app.buttons["设置"].tap()
         XCTAssertTrue(app.navigationBars["阅读设置"].waitForExistence(timeout: 5))
         try captureDarkPage(app, name: "Night reader settings")

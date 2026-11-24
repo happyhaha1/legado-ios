@@ -228,22 +228,17 @@ struct ReaderView: View {
     }
 
     private var textReaderBody: some View {
-        readerCanvas
+        readerChrome
+        .background { readerBackdrop }
         .preferredColorScheme(resolvedStyle.id == "night" ? .dark : .light)
         .readingTabBarHidden()
         .navigationBarBackButtonHidden(true)
         .background {
-            ReaderInteractivePopEnabler()
+            ReaderInteractivePopEnabler(orientation: screenOrientation)
                 .frame(width: 0, height: 0)
         }
         .statusBarHidden(hideStatusBar)
         .readingHomeIndicatorHidden(hideHomeIndicator)
-        .overlay(alignment: .top) {
-            if showsReaderMenu {
-                readerTopChrome
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
-        }
         .animation(.easeOut(duration: 0.22), value: showsReaderMenu)
         .alert("阅读设置未保存", isPresented: readerSettingErrorPresented(inSettings: false)) {
             Button("好", role: .cancel) { readerSettingSaveError = nil }
@@ -268,7 +263,6 @@ struct ReaderView: View {
             } else {
                 readerBrightness = brightnessBeforeReading
             }
-            ReaderScreenOrientation.apply(screenOrientation)
             if ProcessInfo.processInfo.arguments.contains("-uiDemoBookmarks") {
                 activeSheet = .bookmarks
             }
@@ -287,7 +281,6 @@ struct ReaderView: View {
             UIApplication.shared.isIdleTimerDisabled = false
             if speech.isSpeaking || speech.isPaused { speech.toggle(text: "") }
             saveProgress(immediate: true)
-            ReaderScreenOrientation.restoreApplicationDefault()
             if sessionEPUBMode != .original { activity.cancelReading(book) }
             UIDevice.current.isBatteryMonitoringEnabled = false
             if !followsSystemBrightness {
@@ -298,12 +291,6 @@ struct ReaderView: View {
             speech.onNextChapter = nil
             speech.onPreviousChapter = nil
             speech.onRemoteStop = nil
-        }
-        .overlay(alignment: .bottom) {
-            if showsReaderMenu {
-                readerBottomChrome
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -446,9 +433,6 @@ struct ReaderView: View {
                 activity.cancelReading(book)
             }
         }
-        .onChange(of: screenOrientation) { value in
-            ReaderScreenOrientation.apply(value)
-        }
         .onChange(of: themeMode) { _ in
             isAutoReading = false
             readerJumpPosition = nil
@@ -467,24 +451,66 @@ struct ReaderView: View {
         }
     }
 
+    @ViewBuilder private var readerChrome: some View {
+        if #available(iOS 27.1, *), !ReadingCompatibility.usesLegacyUI {
+            readerCanvas
+                .readerWindowLayout(showsControls: showsReaderMenu) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 4) {
+                            Text(model.title).lineLimit(1)
+                            if model.loadedFromCache {
+                                Image(systemName: "arrow.down.circle")
+                                    .accessibilityLabel("已缓存")
+                            }
+                        }
+                        .font(.caption)
+                        readerChapterControls
+                    }
+                    .foregroundStyle(readerChromeTint)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(readerChromeBackground)
+                }
+                .navigationTitle(book.name)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { nativeReaderToolbar }
+                .toolbarVisibility(showsReaderMenu ? .visible : .hidden, for: .navigationBar)
+        } else {
+            readerCanvas
+                .overlay(alignment: .top) {
+                    if showsReaderMenu {
+                        readerTopChrome
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if showsReaderMenu {
+                        readerBottomChrome
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+        }
+    }
 
     private var readerCanvas: some View {
         ZStack {
             readerContent
             readerMenuDismissOverlay
         }
-        .background {
-            ZStack {
-                backgroundColor
-                if let backgroundImage = activeBackgroundImage {
-                    Image(uiImage: backgroundImage)
-                        .resizable()
-                        .scaledToFill()
-                }
+    }
+
+    private var readerBackdrop: some View {
+        ZStack {
+            backgroundColor
+            if let backgroundImage = activeBackgroundImage {
+                Image(uiImage: backgroundImage)
+                    .resizable()
+                    .scaledToFill()
             }
-            .clipped()
-            .ignoresSafeArea()
         }
+        .clipped()
+        .ignoresSafeArea()
     }
 
     private var waitingForChapter: Bool {
@@ -624,15 +650,17 @@ struct ReaderView: View {
                             if case .image = block.content { return block.range }; return nil
                         }
                     }, onTap: { showsReaderMenu.toggle() })
-                HStack {
-                    Button("上一章") { moveChapter(-1) }.disabled(!model.canGoPrevious)
-                    Spacer()
-                    Text("\(currentPage) / \(totalPages)").font(.caption.monospacedDigit())
-                    Spacer()
-                    Button("下一章") { moveChapter(1) }.disabled(!model.canGoNext)
+                if !usesNativeReaderToolbar || !showsReaderMenu {
+                    HStack {
+                        Button("上一章") { moveChapter(-1) }.disabled(!model.canGoPrevious)
+                        Spacer()
+                        Text("\(currentPage) / \(totalPages)").font(.caption.monospacedDigit())
+                        Spacer()
+                        Button("下一章") { moveChapter(1) }.disabled(!model.canGoNext)
+                    }
+                    .padding(.horizontal, 20).padding(.vertical, 10)
+                    .foregroundStyle(foregroundColor)
                 }
-                .padding(.horizontal, 20).padding(.vertical, 10)
-                .foregroundStyle(foregroundColor)
             }
         } else if pageAnimation == 3 {
             ReaderScrollView(
@@ -769,15 +797,19 @@ struct ReaderView: View {
         if showsReaderMenu {
             Color.black
                 .opacity(resolvedStyle.id == "night" ? 0.08 : 0.03)
-                .ignoresSafeArea()
                 .contentShape(ReaderMenuDismissShape())
                 .onTapGesture { showsReaderMenu = false }
                 .accessibilityHidden(true)
         }
     }
 
+    private var usesNativeReaderToolbar: Bool {
+        if #available(iOS 27.1, *) { return !ReadingCompatibility.usesLegacyUI }
+        return false
+    }
+
     private var readingColumnMaxWidth: CGFloat {
-        UIDevice.current.userInterfaceIdiom == .pad ? 760 : .greatestFiniteMagnitude
+        usesNativeReaderToolbar || UIDevice.current.userInterfaceIdiom == .pad ? 760 : .greatestFiniteMagnitude
     }
 
     private var adjacentReadiness: Int {
@@ -919,6 +951,66 @@ struct ReaderView: View {
     }
 
 
+    @available(iOS 27.1, *)
+    @ToolbarContentBuilder private var nativeReaderToolbar: some ToolbarContent {
+        ToolbarItem(placement: .cancellationAction) {
+            Button("返回", systemImage: "chevron.backward") { dismiss() }
+                .accessibilityIdentifier("reader.back")
+        }
+        ToolbarItem(placement: .primaryAction) {
+            Button("目录", systemImage: "list.bullet", action: openReaderContents)
+                .accessibilityIdentifier("reader.contents")
+        }
+        .visibilityPriority(.high)
+        ToolbarItem(placement: .primaryAction) {
+            Button("书签", systemImage: bookmarkSaved ? "bookmark.fill" : "bookmark", action: addBookmark)
+                .accessibilityValue(bookmarkSaved ? "已添加" : "添加当前位置")
+                .disabled(isSavingBookmark)
+        }
+        .visibilityPriority(.high)
+        ToolbarItem(placement: .primaryAction) {
+            Button("外观", systemImage: "textformat.size", action: openReaderAppearance)
+        }
+        if speech.isSpeaking {
+            ToolbarItem(placement: .primaryAction) {
+                Button("停止", systemImage: "stop", action: toggleSpeech)
+            }
+            .visibilityPriority(.high)
+        }
+        ToolbarOverflowMenu {
+            if !speech.isSpeaking {
+                Button("朗读", systemImage: "headphones", action: toggleSpeech)
+                    .disabled(model.hasImageContent)
+            }
+            readerSourceAction
+            Button("设置", systemImage: "gearshape", action: openReaderSettings)
+            readerMoreActions
+        }
+    }
+
+    private func openReaderContents() {
+        showsReaderMenu = false
+        showsTableOfContents = true
+    }
+
+    private func openReaderAppearance() {
+        showsReaderMenu = false
+        activeSheet = .appearance
+    }
+
+    private func openReaderSettings() {
+        showsReaderMenu = false
+        activeSheet = .settings
+    }
+
+    @ViewBuilder private var readerSourceAction: some View {
+        if model.canEditContent {
+            Button("换源", systemImage: "arrow.triangle.2.circlepath", action: openSourceSwitch)
+                .accessibilityIdentifier("reader.changeSource")
+                .accessibilityValue(book.originName)
+        }
+    }
+
     private var readerTopChrome: some View {
         HStack(spacing: 4) {
             readerChromeIconButton("chevron.backward", label: "返回") { dismiss() }
@@ -958,44 +1050,7 @@ struct ReaderView: View {
 
     private var readerMoreMenu: some View {
         Menu {
-            if model.commentsTarget(at: model.currentIndex) != nil {
-                Button("本章评论", systemImage: "text.bubble") {
-                    openChapterComments(at: model.currentIndex)
-                }
-                .accessibilityIdentifier("reader.chapterComments")
-            }
-            Button("搜索正文", systemImage: "magnifyingglass") {
-                showsReaderMenu = false
-                activeSheet = .search
-            }
-            if isLocalEPUB {
-                Button(EPUBReadingMode.original.title, systemImage: "book") {
-                    showsReaderMenu = false
-                    sessionEPUBMode = .original
-                }
-                Button("本章插图", systemImage: "photo.on.rectangle") {
-                    showsReaderMenu = false
-                    illustrationChapter = model.currentChapter
-                }
-            }
-            Button("书签列表", systemImage: "bookmark") {
-                showsReaderMenu = false
-                activeSheet = .bookmarks
-            }
-            Button(isAutoReading ? "停止自动阅读" : "自动阅读", systemImage: isAutoReading ? "stop" : "play") {
-                if isAutoReading {
-                    isAutoReading = false
-                } else {
-                    showsReaderMenu = false
-                    activeSheet = .autoRead
-                }
-            }
-            .disabled(model.hasImageContent)
-            Divider()
-            Button(resolvedStyle.id == "night" ? "切换为日间" : "切换为夜间", systemImage: resolvedStyle.id == "night" ? "sun.max" : "moon") {
-                toggleNightTheme()
-            }
-            .disabled(themeMode == "3")
+            readerMoreActions
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 20, weight: .regular))
@@ -1006,15 +1061,53 @@ struct ReaderView: View {
         .accessibilityLabel("更多")
     }
 
+    @ViewBuilder private var readerMoreActions: some View {
+        if model.commentsTarget(at: model.currentIndex) != nil {
+            Button("本章评论", systemImage: "text.bubble") {
+                openChapterComments(at: model.currentIndex)
+            }
+            .accessibilityIdentifier("reader.chapterComments")
+        }
+        Button("搜索正文", systemImage: "magnifyingglass") {
+            showsReaderMenu = false
+            activeSheet = .search
+        }
+        if isLocalEPUB {
+            Button(EPUBReadingMode.original.title, systemImage: "book") {
+                showsReaderMenu = false
+                sessionEPUBMode = .original
+            }
+            Button("本章插图", systemImage: "photo.on.rectangle") {
+                showsReaderMenu = false
+                illustrationChapter = model.currentChapter
+            }
+        }
+        Button("书签列表", systemImage: "bookmark") {
+            showsReaderMenu = false
+            activeSheet = .bookmarks
+        }
+        Button(isAutoReading ? "停止自动阅读" : "自动阅读", systemImage: isAutoReading ? "stop" : "play") {
+            if isAutoReading {
+                isAutoReading = false
+            } else {
+                showsReaderMenu = false
+                activeSheet = .autoRead
+            }
+        }
+        .disabled(model.hasImageContent)
+        Divider()
+        Button(resolvedStyle.id == "night" ? "切换为日间" : "切换为夜间", systemImage: resolvedStyle.id == "night" ? "sun.max" : "moon") {
+            toggleNightTheme()
+        }
+        .disabled(themeMode == "3")
+    }
+
     private var readerBottomChrome: some View {
         VStack(spacing: 12) {
             readerChapterControls
             Rectangle().fill(Color(uiColor: .separator).opacity(0.35)).frame(height: 0.5)
             LazyVGrid(columns: readerToolbarColumns, spacing: 12) {
-                readerChromeAction("list.bullet", "目录") {
-                    showsReaderMenu = false
-                    showsTableOfContents = true
-                }
+                readerChromeAction("list.bullet", "目录", action: openReaderContents)
                 if model.canEditContent {
                     readerChromeAction("arrow.triangle.2.circlepath", "换源", action: openSourceSwitch)
                     .accessibilityIdentifier("reader.changeSource")
@@ -1022,14 +1115,8 @@ struct ReaderView: View {
                 }
                 readerChromeAction(speech.isSpeaking ? "stop" : "headphones", speech.isSpeaking ? "停止" : "朗读", isActive: speech.isSpeaking) { toggleSpeech() }
                     .disabled(model.hasImageContent)
-                readerChromeAction("textformat.size", "外观") {
-                    showsReaderMenu = false
-                    activeSheet = .appearance
-                }
-                readerChromeAction("gearshape", "设置") {
-                    showsReaderMenu = false
-                    activeSheet = .settings
-                }
+                readerChromeAction("textformat.size", "外观", action: openReaderAppearance)
+                readerChromeAction("gearshape", "设置", action: openReaderSettings)
             }
         }
         .foregroundStyle(readerChromeTint)
@@ -1898,7 +1985,7 @@ struct ReaderView: View {
             }
             .navigationTitle("正文搜索")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $contentSearchQuery, prompt: "搜索本章")
+            .searchable(text: $contentSearchQuery, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索本章")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { activeSheet = nil }

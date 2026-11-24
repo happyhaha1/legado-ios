@@ -99,13 +99,14 @@ final class LiveReadingFlowUITests: XCTestCase {
         waitForBody(containing: "道法无情")
         attach("05-reading")
         showReaderMenu()
-        let currentSourceName = app.buttons["reader.changeSource"].value as? String
-        let replacementID = currentSourceName == "💰QQ阅读[浏览器]" ? "DragonQuestQBall" : "https://bookshelf.html5.qq.com/"
-        let replacementName = currentSourceName == "💰QQ阅读[浏览器]" ? "●QB男生<qq♛" : "💰QQ阅读[浏览器]"
         app.buttons["下一章"].tap()
         waitForBody(containing: "作弊器")
         attach("06-next-chapter")
         showReaderMenu()
+        if #available(iOS 27.1, *) { app.openReadingOverflow() }
+        let currentSourceName = app.buttons["reader.changeSource"].value as? String
+        let replacementID = currentSourceName == "💰QQ阅读[浏览器]" ? "DragonQuestQBall" : "https://bookshelf.html5.qq.com/"
+        let replacementName = currentSourceName == "💰QQ阅读[浏览器]" ? "●QB男生<qq♛" : "💰QQ阅读[浏览器]"
         app.buttons["换源"].tap()
         XCTAssertTrue(app.navigationBars["为《极道天魔》换源"].waitForExistence(timeout: 10))
         let replacement = app.buttons.matching(NSPredicate(
@@ -120,10 +121,15 @@ final class LiveReadingFlowUITests: XCTestCase {
         }
         waitForBody(containing: "作弊器")
         showReaderMenu()
+        if #available(iOS 27.1, *) { app.openReadingOverflow() }
         waitUntil("Replacement source active", timeout: 20) {
             self.app.buttons["reader.changeSource"].value as? String == replacementName
         }
         attach("08-switched-reading")
+        if #available(iOS 27.1, *) {
+            app.textViews["reader.text"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            showReaderMenu()
+        }
         app.buttons["返回"].tap()
         app.terminate()
         app.launchArguments = ["-pageAnim", "0", "-themeMode", "1"]
@@ -133,6 +139,7 @@ final class LiveReadingFlowUITests: XCTestCase {
         resume.tap()
         waitForBody(containing: "作弊器")
         showReaderMenu()
+        if #available(iOS 27.1, *) { app.openReadingOverflow() }
         XCTAssertEqual(app.buttons["reader.changeSource"].value as? String, replacementName)
         attach("09-resumed-reading")
     }
@@ -168,10 +175,11 @@ final class LiveReadingFlowUITests: XCTestCase {
     }
 
     private func showReaderMenu() {
-        if !app.buttons["换源"].exists {
+        let directory = app.buttons["目录"]
+        if !directory.exists {
             app.textViews["reader.text"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         }
-        XCTAssertTrue(app.buttons["换源"].waitForExistence(timeout: 10))
+        XCTAssertTrue(directory.waitForExistence(timeout: 10))
     }
 
     private func waitUntil(_ name: String, timeout: TimeInterval, condition: @escaping () -> Bool) {

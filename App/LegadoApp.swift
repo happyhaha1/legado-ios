@@ -87,6 +87,6 @@ struct LegadoApp: App {
 
 final class LegadoAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
-        ReaderScreenOrientation.supportedOrientations
+        ReaderScreenOrientation.supportedOrientations(for: window)
     }
 }

@@ -185,12 +185,14 @@ private struct BookshelfView: View {
         GeometryReader { geometry in
             ScrollView {
                 VStack(spacing: 0) {
-                    ReadingPageHeader(title: "书架", subtitle: "阅读，让时间有了形状") {
-                        NavigationLink { SearchView() } label: {
-                            ReadingToolbarIcon(systemName: "magnifyingglass")
+                    if !usesNativeBookshelfToolbar {
+                        ReadingPageHeader(title: "书架", subtitle: "阅读，让时间有了形状") {
+                            NavigationLink { SearchView() } label: {
+                                ReadingToolbarIcon(systemName: "magnifyingglass")
+                            }
+                            .accessibilityLabel("搜索")
+                            bookshelfMenu
                         }
-                        .accessibilityLabel("搜索")
-                        bookshelfMenu
                     }
                     if !library.books.isEmpty && library.visibleGroups.count > 1 {
                         bookshelfGroups.padding(.bottom, 24)
@@ -216,7 +218,7 @@ private struct BookshelfView: View {
                             }
                             bookshelfSummary
                             if bookshelfLayout.hasPrefix("grid") {
-                                LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 24) {
+                                LazyVGrid(columns: gridColumns(for: geometry.size.width), alignment: .leading, spacing: 24) {
                                     ForEach(displayedBooks) { book in
                                         BookshelfBookLink(book: book, compact: false, grid: true) { open(book) }
                                     }
@@ -238,8 +240,8 @@ private struct BookshelfView: View {
                 .frame(maxWidth: .infinity)
             }
         }
-        .background(ReadingTheme.canvas)
-        .navigationBarHidden(true)
+        .background { ReadingTheme.canvas.ignoresSafeArea() }
+        .modifier(BookshelfToolbar(isCheckingUpdates: library.isCheckingUpdates) { bookshelfActions })
         .readingNavigationDestination(isPresented: Binding(
             get: { readerDestination != nil }, set: { if !$0 { readerDestination = nil } }
         )) {
@@ -360,52 +362,92 @@ private struct BookshelfView: View {
         .padding(.bottom, 20)
     }
 
+    private var usesNativeBookshelfToolbar: Bool {
+        if #available(iOS 27.1, *) { return !ReadingCompatibility.usesLegacyUI }
+        return false
+    }
+
+    private struct BookshelfToolbar<Actions: View>: ViewModifier {
+        let isCheckingUpdates: Bool
+        @ViewBuilder var actions: () -> Actions
+
+        func body(content: Content) -> some View {
+            if #available(iOS 27.1, *), !ReadingCompatibility.usesLegacyUI {
+                content
+                    .navigationTitle("书架")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .primaryAction) {
+                            NavigationLink { SearchView() } label: {
+                                Label("搜索", systemImage: "magnifyingglass")
+                            }
+                            .accessibilityIdentifier("bookshelf.search")
+                        }
+                        if isCheckingUpdates {
+                            ToolbarItem(placement: .primaryAction) {
+                                ProgressView().controlSize(.small).accessibilityLabel("正在更新目录")
+                            }
+                            .axisBehavior(.verticalPreferred)
+                        }
+                        ToolbarOverflowMenu { actions() }
+                    }
+            } else {
+                content.navigationBarHidden(true)
+            }
+        }
+    }
+
     @ViewBuilder
     private var bookshelfMenu: some View {
         if library.isCheckingUpdates {
             ProgressView().controlSize(.small).frame(width: 44, height: 44)
         } else {
             Menu {
-                Button("更新目录", systemImage: "arrow.clockwise") {
-                    Task { await library.checkForUpdates(sources: sources.sources, group: selectedGroup) }
-                }
-                Button("本地书", systemImage: "plus") { showsLocalImporter = true }
-                Button("书架分组", systemImage: "rectangle.3.group") { showsGroupManager = true }
-                Menu("本分组设置", systemImage: "slider.horizontal.3") {
-                    Picker("书籍排序", selection: Binding(
-                        get: { selectedGroup.bookSort },
-                        set: { sort in Task { await library.setGroupSort(selectedGroup, sort: sort) } }
-                    )) {
-                        Text("跟随默认排序").tag(-1)
-                        ForEach(BookshelfSort.allCases) { sort in Text(sort.title).tag(sort.rawValue) }
-                    }
-                    Button("调整书籍顺序") { showsBookOrder = true }
-                        .disabled(displayedBooks.count < 2)
-                    Toggle("允许下拉更新", isOn: Binding(
-                        get: { selectedGroup.enableRefresh },
-                        set: { enabled in Task { await library.setGroupRefreshEnabled(selectedGroup, enabled: enabled) } }
-                    ))
-                    Toggle("仅更新已读至最新章的书", isOn: Binding(
-                        get: { selectedGroup.onlyUpdateRead },
-                        set: { enabled in Task { await library.setGroupOnlyUpdateRead(selectedGroup, enabled: enabled) } }
-                    ))
-                }
-                Menu("书架布局", systemImage: "square.grid.2x2") {
-                    layoutButton("列表", value: "list")
-                    layoutButton("紧凑列表", value: "compact")
-                    ForEach(2...6, id: \.self) { count in
-                        layoutButton("\(count) 列宫格", value: "grid\(count)")
-                    }
-                }
-                NavigationLink {
-                    FileManagementView()
-                } label: {
-                    Label("文件管理", systemImage: "folder")
-                }
+                bookshelfActions
             } label: {
                 ReadingToolbarIcon(systemName: "ellipsis")
             }
             .accessibilityLabel("更多")
+        }
+    }
+
+    @ViewBuilder private var bookshelfActions: some View {
+        Button("更新目录", systemImage: "arrow.clockwise") {
+            Task { await library.checkForUpdates(sources: sources.sources, group: selectedGroup) }
+        }
+        .disabled(library.isCheckingUpdates)
+        Button("本地书", systemImage: "plus") { showsLocalImporter = true }
+        Button("书架分组", systemImage: "rectangle.3.group") { showsGroupManager = true }
+        Menu("本分组设置", systemImage: "slider.horizontal.3") {
+            Picker("书籍排序", selection: Binding(
+                get: { selectedGroup.bookSort },
+                set: { sort in Task { await library.setGroupSort(selectedGroup, sort: sort) } }
+            )) {
+                Text("跟随默认排序").tag(-1)
+                ForEach(BookshelfSort.allCases) { sort in Text(sort.title).tag(sort.rawValue) }
+            }
+            Button("调整书籍顺序") { showsBookOrder = true }
+                .disabled(displayedBooks.count < 2)
+            Toggle("允许下拉更新", isOn: Binding(
+                get: { selectedGroup.enableRefresh },
+                set: { enabled in Task { await library.setGroupRefreshEnabled(selectedGroup, enabled: enabled) } }
+            ))
+            Toggle("仅更新已读至最新章的书", isOn: Binding(
+                get: { selectedGroup.onlyUpdateRead },
+                set: { enabled in Task { await library.setGroupOnlyUpdateRead(selectedGroup, enabled: enabled) } }
+            ))
+        }
+        Menu("书架布局", systemImage: "square.grid.2x2") {
+            layoutButton("列表", value: "list")
+            layoutButton("紧凑列表", value: "compact")
+            ForEach(2...6, id: \.self) { count in
+                layoutButton("\(count) 列宫格", value: "grid\(count)")
+            }
+        }
+        NavigationLink {
+            FileManagementView()
+        } label: {
+            Label("文件管理", systemImage: "folder")
         }
     }
 
@@ -432,10 +474,13 @@ private struct BookshelfView: View {
         }
     }
 
-    private var gridColumns: [GridItem] {
-        let count = Int(bookshelfLayout.dropFirst(4)) ?? 3
+    private func gridColumns(for width: CGFloat) -> [GridItem] {
+        let preference = Int(bookshelfLayout.dropFirst(4)) ?? 3
         let maximum = dynamicTypeSize.isAccessibilitySize ? 2 : 6
-        return Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .top), count: max(2, min(count, maximum)))
+        let available = max(0, width - 48)
+        let fitting = Int((available + 16) / (112 + 16))
+        let count = usesNativeBookshelfToolbar ? max(1, min(preference, maximum, fitting)) : max(2, min(preference, maximum))
+        return Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .top), count: count)
     }
 
     @ViewBuilder

@@ -86,6 +86,70 @@ final class ReaderPagingGeometryTests: XCTestCase {
         XCTAssertEqual(view.contentOffset.y, pages[pages.count - 2].offset, accuracy: 0.5)
     }
 
+    func testViewportRoundTripKeepsPagedReadingPosition() async throws {
+        let text = (1...80).map { "第\($0)段，调整窗口宽度后仍应读到这一段。English words 与表情🙂。" }.joined(separator: "\n")
+        var position = 0
+        var ranges: [NSRange] = []
+        var page = 1
+        var pageChanges = 0
+        let reader = pagedReader(text: text, title: "第一章", ranges: Binding(get: { ranges }, set: { ranges = $0 }),
+                                 currentPage: Binding(get: { page }, set: { page = $0 }),
+                                 position: Binding(get: { position }, set: { position = $0 }),
+                                 onPageChanged: { pageChanges += 1 })
+        let host = UIHostingController(rootView: reader)
+        let container = UIViewController()
+        container.addChild(host)
+        container.view.addSubview(host.view)
+        host.didMove(toParent: container)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 430, height: 850))
+        window.rootViewController = container
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        func resize(to size: CGSize) async throws {
+            host.view.frame = CGRect(origin: .zero, size: size)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            try await Task.sleep(nanoseconds: 60_000_000)
+        }
+
+        let original = CGSize(width: 370, height: 690)
+        try await resize(to: original)
+        let view = try XCTUnwrap(findTextView(host.view))
+        let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+        defer { coordinator.invalidate() }
+        let originalViewport = view.bounds.size
+        coordinator.turnPage(1)
+        coordinator.turnPage(1)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let anchor = position
+        let originalOffset = view.contentOffset.y
+        let originalPage = page
+        let userPageChanges = pageChanges
+        XCTAssertGreaterThan(anchor, 0)
+        XCTAssertEqual(originalPage, 3)
+        XCTAssertEqual(userPageChanges, 2)
+
+        for size in [CGSize(width: 280, height: 430), CGSize(width: 310, height: 510), original] {
+            try await resize(to: size)
+            XCTAssertEqual(view.bounds.width, originalViewport.width + size.width - original.width)
+            XCTAssertEqual(view.bounds.height, originalViewport.height + size.height - original.height)
+            let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
+            let visibleIndex = try XCTUnwrap(pages.firstIndex { abs($0.offset - view.contentOffset.y) < 0.5 })
+            XCTAssertEqual(page, visibleIndex + 1)
+            let visibleRange = try XCTUnwrap(ranges.indices.contains(visibleIndex) ? ranges[visibleIndex] : nil)
+            XCTAssertTrue(NSLocationInRange(anchor, visibleRange))
+            XCTAssertEqual(position, anchor)
+            XCTAssertEqual(pageChanges, userPageChanges)
+        }
+        XCTAssertEqual(page, originalPage)
+        XCTAssertEqual(view.contentOffset.y, originalOffset, accuracy: 0.5)
+        coordinator.turnPage(1)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertGreaterThan(position, anchor)
+        XCTAssertEqual(pageChanges, userPageChanges + 1)
+    }
+
     func testCoverTurnKeepsNewChapterHeadingVisibleDuringReflow() async throws {
         let text = String(repeating: "这是一段用来测试覆盖翻页的正文。\n", count: 100)
         let first = pagedReader(text: text, title: "第一章 雨夜", animation: 0)
@@ -132,7 +196,9 @@ final class ReaderPagingGeometryTests: XCTestCase {
     private func pagedReader(text: String, title: String, animation: Int = 4,
                              ranges: Binding<[NSRange]> = .constant([]),
                              currentPage: Binding<Int> = .constant(1),
-                             totalPages: Binding<Int> = .constant(1)) -> ReaderTextView {
+                             totalPages: Binding<Int> = .constant(1),
+                             position: Binding<Int> = .constant(0),
+                             onPageChanged: @escaping () -> Void = {}) -> ReaderTextView {
         ReaderTextView(
             text: text, title: title, previousTitle: nil, previousText: "", isPreviousReady: false,
             continuationTitle: nil, continuationText: "", isContinuationReady: false, isVolume: false,
@@ -142,13 +208,52 @@ final class ReaderPagingGeometryTests: XCTestCase {
             titleTopSpacing: 16, titleBottomSpacing: 24, underlineMode: 0, isSelectable: false,
             fullJustify: true, pageAnimation: animation, isEInkMode: false, clickActions: Array(repeating: 0, count: 9),
             backgroundColor: .white, foregroundColor: .black, requestedPosition: 0, jumpPosition: nil,
-            renderRevision: 0, readerPosition: .constant(0), pageRanges: ranges,
+            renderRevision: 0, readerPosition: position, pageRanges: ranges,
             currentPage: currentPage,
             totalPages: totalPages, isAutoReading: false,
             isAutoReadPaused: false, isLoadingNextChapter: false, secondsPerScreen: 10,
             onReachedEnd: { _ in }, onReachedStart: { _ in }, onEnteredPrevious: { _ in },
             onEnteredContinuation: { _ in }, onDeferredRender: {}, onCancelNextLoading: {},
-            onPageChanged: {}, onTapAction: { _ in })
+            onPageChanged: onPageChanged, onTapAction: { _ in })
+    }
+}
+
+@MainActor
+final class ReaderPanelLayoutTests: XCTestCase {
+    func testTabletopSeparatesReadingAndProgressAcrossTheHinge() async throws {
+        guard #available(iOS 27.1, *) else { throw XCTSkip("Reserved regions require iOS 27.1") }
+        let division = CGRect(x: 0, y: 290, width: 400, height: 20)
+        let occlusion = CGRect(x: 380, y: 310, width: 20, height: 290)
+        let reading = UIView()
+        let progress = UIView()
+        let layout = ReaderPanelLayout(division: division, occlusions: [occlusion]) {
+            PanelProbe(view: reading)
+            PanelProbe(view: progress).frame(height: 60)
+        }
+        .frame(width: 400, height: 600)
+        let host = UIHostingController(rootView: layout)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 440, height: 720))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+        await Task.yield()
+
+        let readingFrame = reading.convert(reading.bounds, to: host.view)
+        let progressFrame = progress.convert(progress.bounds, to: host.view)
+        XCTAssertEqual(readingFrame.width, 400, accuracy: 0.5)
+        XCTAssertEqual(readingFrame.height, division.minY, accuracy: 0.5)
+        XCTAssertEqual(progressFrame.minX, readingFrame.minX, accuracy: 0.5)
+        XCTAssertEqual(progressFrame.minY - readingFrame.minY, 540, accuracy: 0.5)
+        XCTAssertEqual(progressFrame.width, occlusion.minX, accuracy: 0.5)
+        XCTAssertEqual(progressFrame.height, 60, accuracy: 0.5)
+    }
+
+    private struct PanelProbe: UIViewRepresentable {
+        let view: UIView
+
+        func makeUIView(context: Context) -> UIView { view }
+        func updateUIView(_ uiView: UIView, context: Context) {}
     }
 }
 

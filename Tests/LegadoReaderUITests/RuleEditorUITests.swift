@@ -87,7 +87,7 @@ final class RuleEditorUITests: XCTestCase {
     }
 
     private func checkChapterComments(in app: XCUIApplication, reader: XCUIElement) {
-        let more = app.buttons["更多"]
+        let more = app.readingOverflow
         let next = app.buttons["下一章"]
         let close = app.buttons["reader.comments.close"]
         let endComments = app.buttons["reader.chapterEndComments"]
@@ -159,7 +159,7 @@ final class RuleEditorUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-uiDemo", "-defaultHomePage", "bookshelf", "-themeMode", "1"]
         app.launch()
-        let more = app.buttons["更多"].firstMatch
+        let more = app.readingOverflow
         XCTAssertTrue(more.waitForExistence(timeout: 20))
         more.tap()
         app.buttons["本分组设置"].tap()
@@ -168,7 +168,11 @@ final class RuleEditorUITests: XCTestCase {
         more.tap()
         app.buttons["本分组设置"].tap()
         XCTAssertTrue(app.buttons["允许下拉更新"].exists)
-        XCTAssertTrue(app.buttons["仅更新已读至最新章的书"].exists)
+        let onlyUpdateRead = app.buttons["仅更新已读至最新章的书"]
+        if !onlyUpdateRead.isHittable {
+            app.collectionViews.containing(.button, identifier: "允许下拉更新").firstMatch.swipeUp()
+        }
+        XCTAssertTrue(onlyUpdateRead.exists)
         app.buttons["调整书籍顺序"].tap()
         XCTAssertTrue(app.navigationBars["调整书籍顺序"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["拖动调整自定义顺序。书籍的自定义顺序在各分组间共用。"].exists)
@@ -264,7 +268,7 @@ final class RuleEditorUITests: XCTestCase {
         let importTitle = fromFileManagement ? "导入 TXT / EPUB" : "本地书"
         let more = fromFileManagement
             ? app.navigationBars["文件管理"].buttons["更多"].firstMatch
-            : app.buttons["更多"].firstMatch
+            : app.readingOverflow
         XCTAssertTrue(more.waitForExistence(timeout: 20))
         more.tap()
         app.buttons[importTitle].firstMatch.tap()
@@ -367,10 +371,10 @@ final class RuleEditorUITests: XCTestCase {
             XCTAssertTrue(text.waitForExistence(timeout: 15))
             XCTAssertTrue((text.value as? String)?.contains("目录锚点跳转成功") == true)
             app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-            app.buttons["更多"].tap()
+            app.openReadingOverflow()
             app.buttons["EPUB 原书排版"].tap()
             XCTAssertTrue(reader.waitForExistence(timeout: 15))
-            app.buttons["EPUB 更多"].tap()
+            app.openReadingOverflow()
             app.buttons["文字阅读与朗读"].tap()
             XCTAssertTrue(text.waitForExistence(timeout: 15))
             XCTAssertTrue((text.value as? String)?.contains("目录锚点跳转成功") == true)

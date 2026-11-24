@@ -268,28 +268,15 @@ struct EPUBReaderView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if model.showsControls { topBar }
-            Group {
-                if let navigator = model.navigator {
-                    EPUBNavigatorHost(navigator: navigator)
-                } else if let error = model.errorMessage {
-                    VStack(spacing: 16) {
-                        Text("无法打开 EPUB").font(.headline)
-                        Text(error).font(.footnote).foregroundStyle(.secondary)
-                        Button("重试") { Task { await model.open(preferences: preferences) } }
-                        Button("返回书架") { dismiss() }
-                    }.padding()
-                } else {
-                    ProgressView("正在打开 EPUB…")
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if model.showsControls, model.navigator != nil { bottomBar }
-        }
-        .background(Color(uiColor: .systemBackground))
-        .navigationBarHidden(true)
+        readerChrome
+        .background(Color(uiColor: .systemBackground).ignoresSafeArea())
         .readingTabBarHidden()
+        .fullScreenCover(isPresented: $showsTOC) { tocSheet }
+        .sheet(isPresented: $showsSettings) { settingsSheet }
+        .sheet(isPresented: $showsBookmarks) { bookmarksSheet }
+        .alert("EPUB 阅读", isPresented: Binding(get: { model.navigator != nil && model.errorMessage != nil }, set: { if !$0 { model.clearError() } })) {
+            Button("好") { model.clearError() }
+        } message: { Text(model.errorMessage ?? "") }
         .task {
             model.onLocationChanged = { locator, chapter in
                 if !isScrubbing, let progress = locator.locations.totalProgression { sliderProgress = progress }
@@ -315,12 +302,71 @@ struct EPUBReaderView: View {
                 Task { await activity.endReading(model.book) }
             }
         }
-        .fullScreenCover(isPresented: $showsTOC) { tocSheet }
-        .sheet(isPresented: $showsSettings) { settingsSheet }
-        .sheet(isPresented: $showsBookmarks) { bookmarksSheet }
-        .alert("EPUB 阅读", isPresented: Binding(get: { model.navigator != nil && model.errorMessage != nil }, set: { if !$0 { model.clearError() } })) {
-            Button("好") { model.clearError() }
-        } message: { Text(model.errorMessage ?? "") }
+    }
+
+    @ViewBuilder private var readerChrome: some View {
+        if #available(iOS 27.1, *), !ReadingCompatibility.usesLegacyUI {
+            readerCanvas
+                .readerWindowLayout(showsControls: model.showsControls && model.navigator != nil) {
+                    bottomBar(includesToolbarActions: false)
+                }
+                .navigationTitle(model.book.name)
+                .navigationBarTitleDisplayMode(.inline)
+                .navigationBarBackButtonHidden(true)
+                .toolbar { nativeToolbar }
+                .toolbarVisibility(model.showsControls ? .visible : .hidden, for: .navigationBar)
+                .background { ReaderInteractivePopEnabler().frame(width: 0, height: 0) }
+        } else {
+            VStack(spacing: 0) {
+                if model.showsControls { topBar }
+                readerCanvas
+                if model.showsControls, model.navigator != nil { bottomBar(includesToolbarActions: true) }
+            }
+            .navigationBarHidden(true)
+        }
+    }
+
+    private var readerCanvas: some View {
+        Group {
+            if let navigator = model.navigator {
+                EPUBNavigatorHost(navigator: navigator)
+            } else if let error = model.errorMessage {
+                VStack(spacing: 16) {
+                    Text("无法打开 EPUB").font(.headline)
+                    Text(error).font(.footnote).foregroundStyle(.secondary)
+                    Button("重试") { Task { await model.open(preferences: preferences) } }
+                    Button("返回书架") { dismiss() }
+                }.padding()
+            } else {
+                ProgressView("正在打开 EPUB…")
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @available(iOS 27.1, *)
+    @ToolbarContentBuilder private var nativeToolbar: some ToolbarContent {
+        ToolbarItem(placement: .cancellationAction) {
+            Button("返回", systemImage: "chevron.backward") { saveProgress(); dismiss() }
+                .accessibilityIdentifier("epub.back")
+        }
+        ToolbarItem(placement: .primaryAction) {
+            Button("目录", systemImage: "list.bullet") { showsTOC = true }
+                .accessibilityIdentifier("epub.contents")
+        }
+        .visibilityPriority(.high)
+        ToolbarItem(placement: .primaryAction) {
+            Button("排版", systemImage: "textformat.size") { showsSettings = true }
+        }
+        .visibilityPriority(.high)
+        ToolbarItem(placement: .primaryAction) {
+            epubAddBookmarkButton
+        }
+        .visibilityPriority(.high)
+        ToolbarOverflowMenu {
+            Button("我的书签", systemImage: "bookmark.fill") { showsBookmarks = true }
+            epubTextModeButton
+        }
     }
 
     private var topBar: some View {
@@ -334,26 +380,35 @@ struct EPUBReaderView: View {
             }
             Spacer(minLength: 0)
             Menu {
-                Button("添加书签", systemImage: "bookmark") {
-                    guard let locator = model.location, let chapter = model.currentChapter else { return }
-                    Task {
-                        await activity.addBookmark(book: model.book, chapter: chapter, position: 0,
-                                                   content: locator.text.highlight ?? chapter.title, epubLocation: locator.jsonString)
-                    }
-                }
+                epubAddBookmarkButton
                 Button("我的书签", systemImage: "bookmark.fill") { showsBookmarks = true }
-                Button(EPUBReadingMode.text.title, systemImage: "speaker.wave.2") {
-                    switchingToText = true
-                    model.onLocationChanged = nil
-                    saveTask?.cancel()
-                    onReadText(model.currentChapter?.index ?? model.initialIndex)
-                }
+                epubTextModeButton
             } label: { Image(systemName: "ellipsis.circle").font(.title3) }
             .accessibilityLabel("EPUB 更多")
         }.padding(.horizontal, 18).padding(.vertical, 12)
     }
 
-    private var bottomBar: some View {
+    private var epubAddBookmarkButton: some View {
+        Button("添加书签", systemImage: "bookmark") {
+            guard let locator = model.location, let chapter = model.currentChapter else { return }
+            Task {
+                await activity.addBookmark(book: model.book, chapter: chapter, position: 0,
+                                           content: locator.text.highlight ?? chapter.title, epubLocation: locator.jsonString)
+            }
+        }
+        .disabled(model.location == nil || model.currentChapter == nil)
+    }
+
+    private var epubTextModeButton: some View {
+        Button(EPUBReadingMode.text.title, systemImage: "speaker.wave.2") {
+            switchingToText = true
+            model.onLocationChanged = nil
+            saveTask?.cancel()
+            onReadText(model.currentChapter?.index ?? model.initialIndex)
+        }
+    }
+
+    private func bottomBar(includesToolbarActions: Bool) -> some View {
         VStack(spacing: 10) {
             HStack {
                 Slider(value: $sliderProgress, in: 0...1) { editing in
@@ -366,15 +421,16 @@ struct EPUBReaderView: View {
                 Text("\(Int(sliderProgress * 100))%")
                     .font(.caption.monospacedDigit()).frame(width: 42)
             }
-            .frame(minHeight: 44)
             HStack {
                 Button { Task { _ = await model.navigator?.goBackward() } } label: { Image(systemName: "chevron.left") }
                     .accessibilityLabel("上一页")
                 Spacer()
-                Button("目录", systemImage: "list.bullet") { showsTOC = true }
-                Spacer()
-                Button("排版", systemImage: "textformat.size") { showsSettings = true }
-                Spacer()
+                if includesToolbarActions {
+                    Button("目录", systemImage: "list.bullet") { showsTOC = true }
+                    Spacer()
+                    Button("排版", systemImage: "textformat.size") { showsSettings = true }
+                    Spacer()
+                }
                 Button { Task { _ = await model.navigator?.goForward() } } label: { Image(systemName: "chevron.right") }
                     .accessibilityLabel("下一页")
             }.font(.subheadline)
