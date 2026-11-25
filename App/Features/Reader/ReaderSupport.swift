@@ -411,7 +411,7 @@ struct DuoNovelPageLayout: Equatable {
         spreadGap = gap
         self.lowerPanel = lowerPanel
         self.occlusions = occlusions.map { $0.intersection(reading) }.filter { !$0.isNull && !$0.isEmpty }
-        bottomInset = lowerPanel == nil ? (gap == nil ? homeInset : min(homeInset, 8)) : 0
+        bottomInset = lowerPanel == nil ? min(homeInset, 8) : 0
     }
 
     func topInset(minimum: CGFloat) -> CGFloat {
@@ -419,7 +419,21 @@ struct DuoNovelPageLayout: Equatable {
     }
 
     var footerInset: CGFloat {
-        occlusions.filter { $0.midY >= reading.midY }.reduce(bottomInset) { max($0, reading.maxY - $1.minY + 2) }
+        bottomOcclusions.reduce(bottomInset) { max($0, reading.maxY - $1.minY + 2) }
+    }
+
+    var footerSideInset: (left: CGFloat, right: CGFloat) {
+        bottomOcclusions.reduce(into: (left: CGFloat.zero, right: CGFloat.zero)) { insets, hole in
+            if hole.midX < reading.midX {
+                insets.left = max(insets.left, hole.maxX - reading.minX + 8)
+            } else {
+                insets.right = max(insets.right, reading.maxX - hole.minX + 8)
+            }
+        }
+    }
+
+    private var bottomOcclusions: [CGRect] {
+        occlusions.filter { $0.midY >= reading.midY }
     }
 
     func headingWidth(page: Int, y: CGFloat, height: CGFloat, left: CGFloat, right: CGFloat) -> CGFloat {
@@ -453,16 +467,25 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
     var body: some View {
         GeometryReader { proxy in
             let insets = proxy.safeAreaInsets
+            let origin = proxy.frame(in: .global).origin
             let left = layoutDirection == .leftToRight ? insets.leading : insets.trailing
-            let safe = CGRect(x: left, y: insets.top, width: proxy.size.width, height: proxy.size.height)
-            let window = CGSize(width: snap(proxy.size.width + insets.leading + insets.trailing),
-                                height: snap(proxy.size.height + insets.top + insets.bottom))
-            let isDuo = traits.isPhone && (traits.verticalBar || regions.hinge != nil)
+            let measured = CGRect(x: origin.x - left, y: origin.y - insets.top,
+                                  width: proxy.size.width + insets.leading + insets.trailing,
+                                  height: proxy.size.height + insets.top + insets.bottom)
+            let full = regions.window.isEmpty ? measured : regions.window
+            let window = CGSize(width: snap(full.width), height: snap(full.height))
+            let safe = CGRect(origin: CGPoint(x: origin.x - full.minX, y: origin.y - full.minY), size: proxy.size)
+            let cover = traits.isPhone && matchesDisplay(window, shortSide: 466, longSide: 678)
+            let inner = traits.isPhone && matchesDisplay(window, shortSide: 669, longSide: 951)
+            let isDuo = traits.isPhone && (traits.verticalBar || regions.hinge != nil || cover || inner)
             Group {
                 if isDuo {
-                    let layout = DuoNovelPageLayout(size: window, hinge: regions.hinge?.frame,
+                    // The inner display can become visible before its inactive fold is reported.
+                    let flatFold = inner && window.width > window.height
+                        ? CGRect(x: window.width / 2, y: 0, width: 0, height: window.height) : nil
+                    let layout = DuoNovelPageLayout(size: window, hinge: regions.hinge?.frame ?? flatFold,
                                                    hingeActive: regions.hinge?.isActive == true,
-                                                   occlusions: readingOcclusions(in: window), homeInset: traits.homeInset,
+                                                   occlusions: readingOcclusions(cover: cover, size: window), homeInset: traits.homeInset,
                                                    mode: mode, allowsSpread: allowsSpread, minimumPageWidth: minimumPageWidth)
                     ZStack(alignment: .topLeading) {
                         content(layout)
@@ -488,8 +511,9 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
         }
         .background {
             GeometryReader { window in
-                let snapshot = Regions(hinge: window.reservedRegions(kind: .division, options: .includeInactive,
-                                                                    layoutDirectionBehavior: .fixed).first,
+                let snapshot = Regions(window: window.frame(in: .global),
+                                       hinge: window.reservedRegions(kind: .division, options: .includeInactive,
+                                                                     layoutDirectionBehavior: .fixed).first,
                                        occlusions: window.reservedRegions(kind: .occlusion, options: .includeInactive,
                                                                          layoutDirectionBehavior: .fixed))
                 WindowObserver { traits = $0 }
@@ -507,13 +531,18 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
 
     private func snap(_ value: CGFloat) -> CGFloat { (value * displayScale).rounded() / displayScale }
 
-    private func readingOcclusions(in size: CGSize) -> [CGRect] {
+    private func matchesDisplay(_ size: CGSize, shortSide: CGFloat, longSide: CGFloat) -> Bool {
+        abs(min(size.width, size.height) - shortSide) < 1 && abs(max(size.width, size.height) - longSide) < 1
+    }
+
+    private func readingOcclusions(cover: Bool, size: CGSize) -> [CGRect] {
         if regions.hinge != nil {
             return regions.occlusions.compactMap { region in
                 region.isActive && hardwareOcclusionIDs.contains(region.id) ? region.frame : nil
             }
         }
-        guard let expected = traits.coverCamera(in: size) else { return [] }
+        guard cover else { return [] }
+        let expected = traits.coverCamera(in: size)
         // The public ID tracks a region over time but doesn't identify the cover camera.
         // Keep its known bounds when the runtime aggregates it with transient system items.
         for region in regions.occlusions where region.isActive {
@@ -527,6 +556,7 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
     }
 
     private struct Regions: Equatable {
+        var window: CGRect = .zero
         var hinge: ReservedRegion?
         var occlusions: [ReservedRegion] = []
     }
@@ -537,11 +567,8 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
         var orientation: UIInterfaceOrientation = .unknown
         var homeInset: CGFloat = 0
 
-        func coverCamera(in size: CGSize) -> CGRect? {
-            guard verticalBar else { return nil }
-            let portrait = abs(size.width - 466) < 1 && abs(size.height - 678) < 1
-            let landscape = abs(size.width - 678) < 1 && abs(size.height - 466) < 1
-            guard portrait || landscape else { return nil }
+        func coverCamera(in size: CGSize) -> CGRect {
+            let portrait = size.height > size.width
             let edge: CGFloat = 88 / 3
             let side: CGFloat = 37
             let farX = size.width - edge - side
@@ -589,7 +616,7 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
                 guard let window else { return }
                 let value = WindowTraits(isPhone: window.traitCollection.userInterfaceIdiom == .phone,
                                          verticalBar: window.traitCollection.verticalBarEdge != .unspecified,
-                                         orientation: window.windowScene?.interfaceOrientation ?? .unknown,
+                                         orientation: window.windowScene?.effectiveGeometry.interfaceOrientation ?? .unknown,
                                          homeInset: window.safeAreaInsets.bottom)
                 guard value != last else { return }
                 last = value

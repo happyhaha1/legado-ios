@@ -527,6 +527,15 @@ final class ReaderScrollGestureTests: XCTestCase {
         print("[DuoNovel] window=\(frame) text=\(initial) heading=\(heading.frame) spread=\(spread)")
         let windowWidth = expectsSpread ? max(frame.width, frame.height) : frame.width
         XCTAssertGreaterThan(initial.width, windowWidth - 12)
+        if !inner {
+            // A camera above the text moves its start down. A camera below it shares the folio band.
+            if initial.minY > 60 {
+                XCTAssertGreaterThan(initial.maxY, frame.height - 36)
+            } else {
+                XCTAssertLessThan(initial.minY, 25)
+                XCTAssertGreaterThan(initial.height, frame.height - 90)
+            }
+        }
         if expectsSpread {
             XCTAssertLessThanOrEqual(initial.width, windowWidth)
             XCTAssertGreaterThan(initial.height, min(frame.height, frame.width) - 100)
@@ -538,6 +547,8 @@ final class ReaderScrollGestureTests: XCTestCase {
             let trailingPage = app.descendants(matching: .any)["reader.text.spread.second"].firstMatch
             XCTAssertTrue(trailingPage.waitForExistence(timeout: 5))
             XCTAssertGreaterThan(trailingPage.frame.minX, initial.midX)
+            XCTAssertFalse((trailingPage.value as? String ?? "").isEmpty)
+            XCTAssertLessThanOrEqual(trailingPage.frame.maxX, initial.maxX + 1)
             let firstFolio = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "1/[0-9]+")).firstMatch
             let secondFolio = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "2/[0-9]+")).firstMatch
             XCTAssertTrue(firstFolio.exists)
@@ -585,6 +596,7 @@ final class ReaderScrollGestureTests: XCTestCase {
             expectation(for: singlePage, evaluatedWith: rightHeading)
             waitForExpectations(timeout: 5)
             XCTAssertEqual(heading.label, chapterTitle)
+            XCTAssertGreaterThan(reader.frame.height, min(frame.height, frame.width) - 80)
 
             tapMenu(inSpread: false)
             selectLayout("自动")

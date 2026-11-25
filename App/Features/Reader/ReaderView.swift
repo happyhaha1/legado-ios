@@ -10,6 +10,7 @@ struct ReaderView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.layoutDirection) private var layoutDirection
     @EnvironmentObject private var library: BookLibraryModel
     @EnvironmentObject private var sourceLibrary: SourceLibraryModel
     @EnvironmentObject private var replaceRules: ReplaceRuleLibraryModel
@@ -516,8 +517,7 @@ struct ReaderView: View {
     }
 
     private var duoMinimumPageWidth: CGFloat {
-        let comfortableWidth = duoNovelPageMode == .automatic ? max(260, fontSize * 9) : max(200, fontSize * 5)
-        return max(comfortableWidth, paddingLeft + paddingRight + fontSize * 4)
+        max(200, paddingLeft + paddingRight + fontSize * 5)
     }
 
     private var readerCanvas: some View {
@@ -571,8 +571,11 @@ struct ReaderView: View {
                     .transaction { $0.animation = nil }
                     .allowsHitTesting(!waitingForChapter)
                     .accessibilityHidden(waitingForChapter)
-                readerFooter(spreadGap: duoLayout?.spreadGap)
-                if let duoLayout { Color.clear.frame(height: duoLayout.footerInset).accessibilityHidden(true) }
+                if let duoLayout {
+                    duoReaderFooter(duoLayout)
+                } else {
+                    readerFooter(spreadGap: nil)
+                }
             }
             .frame(maxWidth: duoLayout == nil ? readingColumnMaxWidth : .infinity)
             .frame(maxWidth: .infinity)
@@ -684,6 +687,17 @@ struct ReaderView: View {
         guard let target = model.commentsTarget(at: index) else { return }
         showsReaderMenu = false
         chapterCommentsTarget = target
+    }
+
+    private func duoReaderFooter(_ layout: DuoNovelPageLayout) -> some View {
+        let sides = layout.footerSideInset
+        return VStack(spacing: 0) {
+            readerFooter(spreadGap: layout.spreadGap)
+        }
+        .padding(.leading, layoutDirection == .leftToRight ? sides.left : sides.right)
+        .padding(.trailing, layoutDirection == .leftToRight ? sides.right : sides.left)
+        .padding(.bottom, layout.bottomInset)
+        .frame(minHeight: layout.footerInset, alignment: .bottom)
     }
 
     @ViewBuilder private func readerFooter(spreadGap: CGFloat?) -> some View {
@@ -1480,7 +1494,7 @@ struct ReaderView: View {
                         }
                         .pickerStyle(.segmented)
                         .accessibilityIdentifier("reader.duoPageMode")
-                        Text(pageAnimation == 3 ? "连续滚动使用单栏。" : "外屏和空间不足时使用单栏。")
+                        Text(pageAnimation == 3 ? "连续滚动使用单栏。" : "展开内屏可铺满单栏或双栏，竖折时双栏分置折痕两侧。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
