@@ -558,6 +558,7 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
 
         func makeUIView(context: Context) -> Probe {
             let view = Probe()
+            view.isUserInteractionEnabled = false
             view.addInteraction(UIHingeInteraction { [weak view] _, _ in view?.report() })
             view.registerForTraitChanges(UITraitCollection.systemTraitsAffectingVerticalBarEdge) {
                 (view: Probe, _) in view.report()
