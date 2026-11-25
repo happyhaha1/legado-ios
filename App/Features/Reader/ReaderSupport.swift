@@ -448,6 +448,27 @@ struct DuoNovelPageLayout: Equatable {
     }
 }
 
+enum DuoNovelDisplay: Equatable {
+    case cover, inner
+
+    init?(points: CGSize, nativePixels: CGSize = .zero) {
+        func matches(_ size: CGSize, short: CGFloat, long: CGFloat) -> Bool {
+            abs(min(size.width, size.height) - short) < 1 && abs(max(size.width, size.height) - long) < 1
+        }
+        if matches(points, short: 466, long: 678) {
+            self = .cover
+        } else if matches(points, short: 669, long: 951) {
+            self = .inner
+        } else if matches(nativePixels, short: 1398, long: 2034) {
+            self = .cover
+        } else if matches(nativePixels, short: 2007, long: 2853) {
+            self = .inner
+        } else {
+            return nil
+        }
+    }
+}
+
 @available(iOS 27.1, *)
 struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
     let mode: DuoNovelPageMode
@@ -460,23 +481,28 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
 
     @Environment(\.displayScale) private var displayScale
     @State private var traits = WindowTraits()
+    @State private var windowGeometry: WindowGeometry?
 
     var body: some View {
         GeometryReader { proxy in
-            let full = traits.boundsInReader
+            let readerFrame = proxy.frame(in: .global)
+            let full = windowGeometry?.frame.offsetBy(dx: -readerFrame.minX, dy: -readerFrame.minY)
+                ?? traits.boundsInReader
             let window = CGSize(width: snap(full.width), height: snap(full.height))
             let safe = CGRect(origin: CGPoint(x: -full.minX, y: -full.minY), size: proxy.size)
-            let cover = matchesDisplay(window, shortSide: 466, longSide: 678)
-            let inner = matchesDisplay(window, shortSide: 669, longSide: 951)
-            let isDuo = traits.verticalBar || traits.hinge != nil || cover || inner
+            let display = DuoNovelDisplay(points: window, nativePixels: traits.nativePixels)
+            let division = windowGeometry?.division ?? traits.hinge?.frame
+            let divisionActive = windowGeometry?.division != nil
+                ? windowGeometry?.divisionActive == true : traits.hinge?.isActive == true
+            let isDuo = !full.isEmpty && (traits.verticalBar || division != nil || display != nil)
             Group {
                 if isDuo {
                     // The inner display can become visible before its inactive fold is reported.
-                    let flatFold = inner && window.width > window.height
+                    let flatFold = display == .inner && window.width > window.height
                         ? CGRect(x: window.width / 2, y: 0, width: 0, height: window.height) : nil
-                    let layout = DuoNovelPageLayout(size: window, hinge: traits.hinge?.frame ?? flatFold,
-                                                   hingeActive: traits.hinge?.isActive == true,
-                                                   occlusions: readingOcclusions(cover: cover, size: window), homeInset: traits.homeInset,
+                    let layout = DuoNovelPageLayout(size: window, hinge: division ?? flatFold,
+                                                   hingeActive: divisionActive,
+                                                   occlusions: readingOcclusions(cover: display == .cover, size: window), homeInset: traits.homeInset,
                                                    mode: mode, allowsSpread: allowsSpread, minimumPageWidth: minimumPageWidth)
                     ZStack(alignment: .topLeading) {
                         content(layout)
@@ -500,14 +526,34 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
             }
             .onChange(of: isDuo, initial: true) { _, value in onDuoChanged(value) }
         }
+        .background {
+            GeometryReader { proxy in
+                // Query regions in the full window, including the area beneath the rails.
+                let geometry = WindowGeometry(proxy)
+                Color.clear.onChange(of: geometry, initial: true) { _, value in windowGeometry = value }
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+        }
         .background { WindowObserver { traits = $0 }.allowsHitTesting(false) }
         .ignoresSafeArea(.keyboard)
     }
 
     private func snap(_ value: CGFloat) -> CGFloat { (value * displayScale).rounded() / displayScale }
 
-    private func matchesDisplay(_ size: CGSize, shortSide: CGFloat, longSide: CGFloat) -> Bool {
-        abs(min(size.width, size.height) - shortSide) < 1 && abs(max(size.width, size.height) - longSide) < 1
+    private struct WindowGeometry: Equatable {
+        let frame: CGRect
+        let division: CGRect?
+        let divisionActive: Bool
+
+        init(_ proxy: GeometryProxy) {
+            frame = proxy.frame(in: .global)
+            let regions = proxy.reservedRegions(kind: .division, options: .includeInactive,
+                                                layoutDirectionBehavior: .fixed)
+            let region = regions.first(where: \.isActive) ?? regions.first
+            division = region?.frame
+            divisionActive = region?.isActive == true
+        }
     }
 
     private func readingOcclusions(cover: Bool, size: CGSize) -> [CGRect] {
@@ -530,6 +576,7 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
 
     private struct WindowTraits: Equatable {
         var boundsInReader = CGRect.zero
+        var nativePixels = CGSize.zero
         var hinge: UIView.ReservedRegion?
         var occlusions: [UIView.ReservedRegion] = []
         var hardwareOcclusions: [CGRect] = []
@@ -601,6 +648,7 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
                     region.isActive && hardwareOcclusionIDs.contains(region.id) ? region.frame : nil
                 }
                 let value = WindowTraits(boundsInReader: window.convert(window.bounds, to: self),
+                                         nativePixels: window.windowScene?.screen.nativeBounds.size ?? .zero,
                                          hinge: hinge, occlusions: occlusions, hardwareOcclusions: hardwareOcclusions,
                                          verticalBar: traitCollection.verticalBarEdge != .unspecified,
                                          orientation: window.windowScene?.effectiveGeometry.interfaceOrientation ?? .unknown,

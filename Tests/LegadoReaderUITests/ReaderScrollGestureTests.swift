@@ -522,7 +522,8 @@ final class ReaderScrollGestureTests: XCTestCase {
         let spread = rightHeading.exists
         let chapterTitle = spread ? rightHeading.label : title
         let inner = abs(min(frame.width, frame.height) - 669) < 2
-        let expectsSpread = inner && initial.width > 900
+        let posture = ProcessInfo.processInfo.environment["LEGADO_DUO_POSTURE"]
+        let expectsSpread = posture.map { $0 == "flat" || $0 == "book" } ?? (inner && initial.width > 900)
         XCTAssertEqual(spread, expectsSpread, "竖折内屏使用双栏，横折和外屏使用单栏")
         print("[DuoNovel] window=\(frame) text=\(initial) heading=\(heading.frame) spread=\(spread)")
         let windowWidth = expectsSpread ? max(frame.width, frame.height) : frame.width

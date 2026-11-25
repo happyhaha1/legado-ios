@@ -5,6 +5,20 @@ import XCTest
 @testable import Legado
 
 @MainActor
+final class DuoNovelDisplayTests: XCTestCase {
+    func testPhysicalDisplayIdentifiesDuoWhenLogicalSizeDoesNotMatch() {
+        XCTAssertEqual(DuoNovelDisplay(points: CGSize(width: 860, height: 605),
+                                       nativePixels: CGSize(width: 2007, height: 2853)), .inner)
+        XCTAssertEqual(DuoNovelDisplay(points: CGSize(width: 420, height: 611),
+                                       nativePixels: CGSize(width: 2034, height: 1398)), .cover)
+        XCTAssertNil(DuoNovelDisplay(points: CGSize(width: 874, height: 402),
+                                     nativePixels: CGSize(width: 1206, height: 2622)))
+        XCTAssertEqual(DuoNovelDisplay(points: CGSize(width: 951, height: 669),
+                                       nativePixels: CGSize(width: 1398, height: 2034)), .inner)
+    }
+}
+
+@MainActor
 final class ReaderPagingGeometryTests: XCTestCase {
     func testPagesContainWholeLinesAndCoverTheDocumentWithoutGaps() throws {
         for size in [CGSize(width: 430, height: 750), CGSize(width: 844, height: 280)] {
