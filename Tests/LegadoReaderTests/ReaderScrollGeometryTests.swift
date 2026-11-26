@@ -435,7 +435,106 @@ final class ReaderPagingGeometryTests: XCTestCase {
         (view as? UITextView) ?? view.subviews.lazy.compactMap(findTextView).first
     }
 
+    func testBackwardChapterFlipLandsOnPreviousChapterLastPage() async throws {
+        let previousChapter = (1...60).map { "第\($0)段，回退到上一章应当停在最后一页，不是第一页。" }.joined(separator: "\n")
+        let currentChapter = (1...140).map { "第\($0)段，新一章刚打开时停在第一页。" }.joined(separator: "\n")
+        var currentPage = 1
+        var totalPages = 1
+        var position = 0
+        let opening = pagedReader(text: currentChapter, title: "第二章 灯塔", animation: 0,
+                                  currentPage: Binding(get: { currentPage }, set: { currentPage = $0 }),
+                                  totalPages: Binding(get: { totalPages }, set: { totalPages = $0 }),
+                                  position: Binding(get: { position }, set: { position = $0 }))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let host = UIHostingController(rootView: opening)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let view = try XCTUnwrap(findTextView(host.view))
+        let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+        defer { coordinator.invalidate() }
+        XCTAssertEqual(currentPage, 1)
+
+        // The previous chapter is still loading when the flip happens, so the
+        // reader asks for the end-of-chapter sentinel.
+        var flip = pagedReader(text: previousChapter, title: "第一章 雨夜", animation: 0,
+                               requestedPosition: Int.max, chapterGeneration: 1,
+                               currentPage: Binding(get: { currentPage }, set: { currentPage = $0 }),
+                               totalPages: Binding(get: { totalPages }, set: { totalPages = $0 }),
+                               position: Binding(get: { position }, set: { position = $0 }))
+        host.rootView = flip
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
+        let last = try XCTUnwrap(pages.last)
+        XCTAssertGreaterThan(pages.count, 1)
+        XCTAssertEqual(currentPage, pages.count)
+        XCTAssertEqual(view.contentOffset.y, last.offset, accuracy: 0.5)
+
+        // A style-only recomposition must keep the last page instead of
+        // falling back to the chapter's first page.
+        flip.fontRevision += 1
+        host.rootView = flip
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(currentPage, pages.count)
+        XCTAssertEqual(view.contentOffset.y, last.offset, accuracy: 0.5)
+    }
+
+    func testBackwardChapterFlipLandsOnPreviousChapterLastSpread() async throws {
+        let previousChapter = (1...60).map { "第\($0)段，双栏回退到上一章应当停在最后一屏。" }.joined(separator: "\n")
+        let currentChapter = (1...140).map { "第\($0)段，新一章刚打开时停在第一屏。" }.joined(separator: "\n")
+        var currentPage = 1
+        var totalPages = 1
+        var position = 0
+        var ranges: [NSRange] = []
+        let binding = Binding(get: { ranges }, set: { ranges = $0 })
+        let opening = pagedReader(text: currentChapter, title: "第二章 灯塔", animation: 0,
+                                  spreadGap: 24, spreadSecondIdentifier: "reader.spread.trailing",
+                                  ranges: binding,
+                                  currentPage: Binding(get: { currentPage }, set: { currentPage = $0 }),
+                                  totalPages: Binding(get: { totalPages }, set: { totalPages = $0 }),
+                                  position: Binding(get: { position }, set: { position = $0 }))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 430, height: 850))
+        let host = UIHostingController(rootView: opening)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let view = try XCTUnwrap(findTextView(host.view))
+        let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+        defer { coordinator.invalidate() }
+        XCTAssertEqual(currentPage, 1)
+
+        let flip = pagedReader(text: previousChapter, title: "第一章 雨夜", animation: 0,
+                               requestedPosition: Int.max, chapterGeneration: 1,
+                               spreadGap: 24, spreadSecondIdentifier: "reader.spread.trailing",
+                               ranges: binding,
+                               currentPage: Binding(get: { currentPage }, set: { currentPage = $0 }),
+                               totalPages: Binding(get: { totalPages }, set: { totalPages = $0 }),
+                               position: Binding(get: { position }, set: { position = $0 }))
+        host.rootView = flip
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32, fitsTrailingLineSpacing: true)
+        let lastIndex = pages.count - 1
+        let expectedLeading = lastIndex - lastIndex % 2
+        XCTAssertGreaterThan(pages.count, 2)
+        XCTAssertEqual(totalPages, pages.count)
+        XCTAssertEqual(currentPage, expectedLeading + 1)
+        XCTAssertEqual(view.contentOffset.y, pages[expectedLeading].offset, accuracy: 0.5)
+    }
+
     private func pagedReader(text: String, title: String, animation: Int = 4,
+                             requestedPosition: Int = 0, chapterGeneration: Int = 0,
                              spreadGap: CGFloat? = nil,
                              spreadSecondIdentifier: String? = nil,
                              ranges: Binding<[NSRange]> = .constant([]),
@@ -452,14 +551,14 @@ final class ReaderPagingGeometryTests: XCTestCase {
             headerInset: 0, footerInset: 0, fontWeight: 0, titleMode: 0, titleSize: 4,
             titleTopSpacing: 16, titleBottomSpacing: 24, underlineMode: 0, isSelectable: false,
             fullJustify: true, pageAnimation: animation, isEInkMode: false, clickActions: Array(repeating: 0, count: 9),
-            backgroundColor: .white, foregroundColor: .black, requestedPosition: 0, jumpPosition: nil,
+            backgroundColor: .white, foregroundColor: .black, requestedPosition: requestedPosition, jumpPosition: nil,
             renderRevision: 0, readerPosition: position, pageRanges: ranges,
             currentPage: currentPage,
             totalPages: totalPages, isAutoReading: false,
             isAutoReadPaused: false, isLoadingNextChapter: false, secondsPerScreen: 10,
             onReachedEnd: onReachedEnd, onReachedStart: { _ in }, onEnteredPrevious: { _ in },
             onEnteredContinuation: { _ in }, onDeferredRender: {}, onCancelNextLoading: {},
-            onPageChanged: onPageChanged, onTapAction: { _ in },
+            onPageChanged: onPageChanged, onTapAction: { _ in }, chapterGeneration: chapterGeneration,
             spreadGap: spreadGap, spreadSecondIdentifier: spreadSecondIdentifier)
     }
 }

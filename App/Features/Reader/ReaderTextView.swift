@@ -349,6 +349,10 @@ struct ReaderTextView: UIViewRepresentable {
             }
             view.textStorage.setAttributedString(rendered)
             context.coordinator.isApplyingContent = false
+            // Publish the new text height before scrolling: right after
+            // setAttributedString the scroll view still reports the previous
+            // content size, so a last-page offset would clamp to the top.
+            view.layoutIfNeeded()
             context.coordinator.scroll(to: position, in: view, preservingAnchor: !primaryContentChanged)
             let generation = context.coordinator.layoutGeneration
             DispatchQueue.main.async { [weak coordinator = context.coordinator] in
@@ -632,6 +636,7 @@ struct ReaderTextView: UIViewRepresentable {
             }
         }
 
+
         func restorePendingPage(in view: UITextView) {
             guard let position = pendingPagePosition, !isApplyingContent,
                   view.bounds.width > 0, view.bounds.height > 0 else { return }
@@ -669,7 +674,8 @@ struct ReaderTextView: UIViewRepresentable {
                 reflowedPage = index + 1
                 lastReportedPage = index + 1
             }
-            view.setContentOffset(CGPoint(x: 0, y: pages[index].offset), animated: false)
+            let target = pages[index].offset
+            view.setContentOffset(CGPoint(x: 0, y: target), animated: false)
             pendingPagePosition = nil
         }
 
@@ -935,7 +941,6 @@ struct ReaderTextView: UIViewRepresentable {
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            guard !parent.holdsDisplayedPage, !isRenderingAutoPage, !isApplyingContent, pendingPagePosition == nil else { return }
             guard let view = scrollView as? UITextView, !view.text.isEmpty else { return }
             if parent.pageAnimation != 3, lastViewportSize != view.bounds.size { return }
             if parent.isLoadingNextChapter, !didRequestLoadingCancellation {
