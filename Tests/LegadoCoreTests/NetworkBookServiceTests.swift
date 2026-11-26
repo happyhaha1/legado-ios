@@ -12,6 +12,19 @@ private struct BookFlowMockTransport: HTTPTransport {
     }
 }
 
+private struct BookFlowStatusTransport: HTTPTransport {
+    let pages: [String: String]
+    let statusCode: Int
+
+    func data(for request: URLRequest) async throws -> HTTPResponse {
+        let url = try #require(request.url)
+        guard let body = pages[url.absoluteString] else {
+            return .init(data: Data(), statusCode: statusCode, headers: [:], finalURL: url)
+        }
+        return .init(data: Data(body.utf8), statusCode: 200, headers: [:], finalURL: url)
+    }
+}
+
 struct NetworkBookServiceTests {
     @Test(arguments: [
         #"<img alt="x > y" src="/formula~large.png?token=one&amp;size=2">"#,
@@ -65,32 +78,40 @@ struct NetworkBookServiceTests {
         #expect(body.diagnostics.contains { $0.severity == .error && $0.code == "content.page_limit" })
     }
 
-    @Test func loadsDetailPaginatedTocAndPaginatedContent() async throws {
+    @Test func searchesAndReadsWithLargeSharedJavaScriptLibrary() async throws {
         let transport = BookFlowMockTransport(pages: [
+            "https://reader.example.test/search?q=reader": #"{"books":[{"name":"搜索结果名","url":"/book/1"}]}"#,
             "https://reader.example.test/book/1": """
                 <main class="book"><h1>迁移实战</h1><a class="author">作者甲</a>
                 <img class="cover" src="/cover.jpg"><p class="intro">一本测试书</p>
                 <a class="toc" href="/book/1/toc/1">目录</a></main>
                 """,
             "https://reader.example.test/book/1/toc/1": """
-                <ul><li class="chapter"><a href="/chapter/1">第一章</a></li></ul>
+                <ul><li class="chapter"><a href="/chapter/1">章名：第一章</a></li></ul>
                 <a class="next" href="/book/1/toc/2">下一页</a>
                 """,
             "https://reader.example.test/book/1/toc/2": """
-                <ul><li class="chapter"><a href="/chapter/2">第二章</a></li></ul>
+                <ul><li class="chapter"><a href="/chapter/2">章名：第二章</a></li></ul>
                 """,
             "https://reader.example.test/chapter/1": """
-                <h1>第一章 新标题</h1><article><p>第一段</p></article>
+                <h1>第一章 新标题</h1><article><p>试读：第一段</p></article>
                 <a class="next" href="/chapter/1?page=2">下一页</a>
                 """,
             "https://reader.example.test/chapter/1?page=2": """
-                <article><p>第二段</p></article>
+                <article><p>试读：第二段</p></article>
                 """
         ])
         var source = BookSource(
             bookSourceUrl: "https://reader.example.test",
             bookSourceName: "完整链路源"
         )
+        source.jsLib = "/*\(String(repeating: "x", count: 1_400_000))*/\n" + """
+            function searchPath(keyword) { return '/search?q=' + encodeURIComponent(keyword); }
+            function chapterTitle(value) { return value.replace(/^章名：/, ''); }
+            function chapterParagraph(value) { return value.replace(/^试读：/, ''); }
+            """
+        source.searchUrl = "@js:searchPath(key)"
+        source.ruleSearch = .init(bookList: "$.books[*]", name: "name", bookUrl: "url")
         var info = BookInfoRule()
         info.`init` = "@CSS:main.book"
         info.name = "@CSS:h1@text"
@@ -102,22 +123,19 @@ struct NetworkBookServiceTests {
         source.ruleBookInfo = info
         var toc = TocRule()
         toc.chapterList = "@CSS:li.chapter"
-        toc.chapterName = "@CSS:a@text"
+        toc.chapterName = "@CSS:a@text@js:chapterTitle(result)"
         toc.chapterUrl = "@CSS:a@href"
         toc.nextTocUrl = "@CSS:a.next@href"
         source.ruleToc = toc
         var content = ContentRule()
-        content.content = "@CSS:article p@text"
+        content.content = "@CSS:article p@text@js:chapterParagraph(result)"
         content.title = "@CSS:h1@text"
         content.nextContentUrl = "@CSS:a.next@href"
         source.ruleContent = content
-        let searchBook = SearchBook(
-            bookURL: "https://reader.example.test/book/1",
-            origin: source.bookSourceUrl,
-            originName: source.bookSourceName,
-            type: 0,
-            name: "搜索结果名"
-        )
+        let search = await BookSearchService(transport: transport).search(keyword: "reader", page: 1, source: source)
+        #expect(search.diagnostics.isEmpty)
+        let searchBook = try #require(search.books.first)
+        #expect(searchBook.name == "搜索结果名")
         let service = NetworkBookService(transport: transport)
 
         let detail = await service.loadDetail(searchBook: searchBook, source: source)
@@ -407,6 +425,28 @@ struct NetworkBookServiceTests {
         let report = await NetworkBookService(transport: transport).loadContent(book: book, chapter: chapter, source: source)
         #expect(report.content == "完整副文")
         #expect(report.diagnostics.isEmpty)
+    }
+    @Test func scriptContentStillLoadsWhenChapterPageIsUnavailable() async {
+        let base = "https://reader.example.test"
+        let transport = BookFlowStatusTransport(pages: [:], statusCode: 404)
+        var source = BookSource(bookSourceUrl: base, bookSourceName: "脚本正文")
+        var rules = ContentRule()
+        rules.content = "@js:'来自脚本 ' + String(baseUrl).split('#')[1]"
+        source.ruleContent = rules
+        let book = Book(bookUrl: base + "/book", name: "书", origin: base)
+        let chapter = BookChapter(
+            url: base + "/reader/123456789012345#987654321098765",
+            title: "第一章",
+            bookUrl: book.bookUrl,
+            index: 0
+        )
+
+        let report = await NetworkBookService(transport: transport)
+            .loadContent(book: book, chapter: chapter, source: source)
+
+        #expect(report.content == "来自脚本 987654321098765")
+        #expect(report.diagnostics.map(\.code) == ["content.page_unavailable"])
+        #expect(report.diagnostics.first?.severity == .warning)
     }
 
     @Test func titleFormattingRejectsOversizedScriptAndPreservesOversizedOrUndefinedResults() async throws {

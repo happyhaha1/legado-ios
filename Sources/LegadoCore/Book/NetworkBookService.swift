@@ -552,6 +552,7 @@ public struct NetworkBookService: Sendable {
                 rule: chapter.url
             )])
         }
+        let contentIsScript = Self.isScriptRule(contentRule)
         var queue = [chapter.url]
         var visited = Set<String>()
         var requested = Set<String>()
@@ -570,19 +571,35 @@ public struct NetworkBookService: Sendable {
             queue.removeFirst()
             guard pageURL != stopURL, requested.insert(pageURL).inserted else { continue }
             do {
-                let response = try await request(
-                    pageURL,
-                    source: source,
-                    stage: .content,
-                    baseURL: URL(string: chapter.baseUrl),
-                    context: .init(
-                        variables: contentVariables,
+                let response: HTTPResponse
+                do {
+                    response = try await request(
+                        pageURL,
                         source: source,
-                        book: book,
-                        chapter: chapter
-                    ),
-                    contentRules: rules
-                )
+                        stage: .content,
+                        baseURL: URL(string: chapter.baseUrl),
+                        context: .init(
+                            variables: contentVariables,
+                            source: source,
+                            book: book,
+                            chapter: chapter
+                        ),
+                        contentRules: rules
+                    )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let failure where contentIsScript {
+                    guard let fallback = URL(string: pageURL) ?? URL(string: chapter.baseUrl) else {
+                        throw failure
+                    }
+                    diagnostics.append(.init(
+                        severity: .warning,
+                        code: "content.page_unavailable",
+                        message: "章节页无法访问，继续执行脚本正文规则：\(failure.localizedDescription)",
+                        rule: pageURL
+                    ))
+                    response = HTTPResponse(data: Data(), statusCode: 200, headers: [:], finalURL: fallback)
+                }
                 let canonicalURL = response.finalURL.absoluteString
                 guard canonicalURL != stopURL,
                       visited.insert(pageIdentity(pageURL, finalURL: canonicalURL)).inserted else { continue }
@@ -930,6 +947,11 @@ public struct NetworkBookService: Sendable {
     private func nonempty(_ value: String?) -> String? {
         guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return value
+    }
+
+    private static func isScriptRule(_ rule: String) -> Bool {
+        let lowercased = rule.lowercased()
+        return lowercased.hasPrefix("@js:") || lowercased.hasPrefix("<js>")
     }
 
     private func diagnostic(_ error: Error, stage: String, rule: String) -> RuleDiagnostic {

@@ -26,7 +26,8 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("JavaScriptCore"),
                 .linkedFramework("CryptoKit"),
-                .linkedLibrary("sqlite3")
+                .linkedLibrary("sqlite3"),
+                .linkedLibrary("z")
             ]
         ),
         .testTarget(

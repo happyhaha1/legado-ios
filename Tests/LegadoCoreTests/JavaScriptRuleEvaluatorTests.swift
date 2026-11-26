@@ -125,7 +125,7 @@ struct JavaScriptRuleEvaluatorTests {
 
     @Test func javaCipherRejectsInvalidInputsAndUnsupportedPackageImports() throws {
         for script in [
-            "var i = new JavaImporter(); i.importPackage(Packages.java.io);",
+            "var i = new JavaImporter(); i.importPackage(Packages.java.io.File);",
             "Packages.javax.crypto.Cipher.getInstance('DES/ECB/NoPadding');",
             "var i = new JavaImporter(Packages.java.lang, Packages.javax.crypto.spec, Packages.javax.crypto); with(i) { var c = Cipher.getInstance('AES/CBC/PKCS5Padding'); c.init(2, SecretKeySpec(String('short').getBytes(), 'AES'), IvParameterSpec(String('0123456789abcdef').getBytes())); c.doFinal([1, 2, 3]); }"
         ] {
@@ -188,7 +188,7 @@ struct JavaScriptRuleEvaluatorTests {
 
     @Test func javaImporterDoesNotExposeArbitraryNativeClasses() throws {
         let value = try JavaScriptRuleEvaluator().evaluate(
-            script: "typeof Packages.java.io + ':' + typeof Packages.java.lang.Runtime + ':' + Object.isFrozen(Packages)",
+            script: "typeof Packages.java.io.File + ':' + typeof Packages.java.lang.Runtime + ':' + Object.isFrozen(Packages)",
             result: .null,
             executionContext: .init()
         )
@@ -272,6 +272,30 @@ struct JavaScriptRuleEvaluatorTests {
         )
 
         #expect(value.value.stringValue == "lib:ok")
+    }
+
+    @Test func reportsSeparateLibraryAndRuleLengthLimits() async {
+        var source = BookSource(bookSourceUrl: "https://js-limit.example.test", bookSourceName: "脚本限制")
+        source.jsLib = "/*\(String(repeating: "x", count: 2 * 1_024 * 1_024))*/"
+        let engine = RuleEngine()
+        let oversizedLibrary = await engine.evaluate("@js:1", in: .null, context: .init(source: source))
+        #expect(oversizedLibrary.diagnostics.contains {
+            $0.code == "rule.resource_limit" && $0.message == "书源 jsLib 超过长度上限"
+        })
+
+        let oversizedRule = await engine.evaluate("@js:/*\(String(repeating: "x", count: 64 * 1_024))*/1", in: .null)
+        #expect(oversizedRule.diagnostics.contains {
+            $0.code == "rule.resource_limit" && $0.message == "JavaScript 规则超过长度上限"
+        })
+    }
+
+    @Test func executesTerminatingLoopsInLargeLibraries() async {
+        var source = BookSource(bookSourceUrl: "https://js-loop.example.test", bookSourceName: "循环检查")
+        source.jsLib = "/*\(String(repeating: "x", count: 64 * 1_024))*/ for (;;) { break; }"
+        let result = await RuleEngine().evaluate("@js:1", in: .null, context: .init(source: source))
+
+        #expect(result.diagnostics.isEmpty)
+        #expect(result.values == [.number(1)])
     }
     @Test func providesAjaxAndConnectWithLegadoURLOptions() throws {
         var source = BookSource(bookSourceUrl: "https://js-network.example.test", bookSourceName: "JS 网络源")

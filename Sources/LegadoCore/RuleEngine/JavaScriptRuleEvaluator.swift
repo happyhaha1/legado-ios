@@ -1,5 +1,4 @@
 import CryptoKit
-import CommonCrypto
 import Foundation
 import JavaScriptCore
 import SwiftSoup
@@ -267,6 +266,8 @@ private final class JavaScriptRedirectBlocker: NSObject, URLSessionTaskDelegate,
 }
 
 public struct JavaScriptRuleEvaluator: Sendable {
+    private static let maximumLibraryLength = 2 * 1_024 * 1_024
+
     public var maximumScriptLength: Int
     public var maximumResultLength: Int
     private let networkLoader: any JavaScriptNetworkLoading
@@ -356,7 +357,6 @@ public struct JavaScriptRuleEvaluator: Sendable {
             guard script.utf8.count <= maximumScriptLength else {
                 throw RuleEngineError.resourceLimit(rule: script, detail: "JavaScript 规则超过长度上限")
             }
-            try rejectUnboundedExecution(script)
             guard let context = JSContext() else {
                 throw RuleEngineError.invalidInput(rule: script, expected: "无法创建 JavaScriptCore 上下文")
             }
@@ -371,16 +371,19 @@ public struct JavaScriptRuleEvaluator: Sendable {
                 defer { handlingException = false }
                 exceptionMessage = exception?.toString() ?? exceptionMessage ?? "未知 JavaScript 异常"
             }
+            let budget = try JavaScriptExecutionBudget(context: context, cancellationCheck: { try Task.checkCancellation() })
+            let preparedScript = try budget.prepare(script)
             context.setObject(0, forKeyedSubscript: "gInt" as NSString)
             var formatted = chapters
             var diagnostics: [RuleDiagnostic] = []
             for index in formatted.indices {
-                autoreleasepool {
+                try autoreleasepool {
                     exceptionMessage = nil
                     context.exception = nil
                     installChapter(in: context, chapter: formatted[index])
                     context.setObject(index + 1, forKeyedSubscript: "index" as NSString)
-                    let value = context.evaluateScript(script)
+                    let value = context.evaluateScript(preparedScript)
+                    try budget.check()
                     // Rhino unwraps null/undefined to null: keep the old title.
                     let title = value.flatMap { $0.isNull || $0.isUndefined ? nil : $0.toString() }
                     if let exceptionMessage {
@@ -428,7 +431,6 @@ public struct JavaScriptRuleEvaluator: Sendable {
         guard script.utf8.count <= maximumScriptLength else {
             throw RuleEngineError.resourceLimit(rule: script, detail: "JavaScript 规则超过长度上限")
         }
-        try rejectUnboundedExecution(script)
 
         let box = JSVariableBox(executionContext.rssArticle?.variableMap.merging(executionContext.variables) { _, current in current }
             ?? executionContext.variables)
@@ -461,7 +463,14 @@ public struct JavaScriptRuleEvaluator: Sendable {
         context.setObject(executionContext.page ?? 0, forKeyedSubscript: "page" as NSString)
         installJava(in: context, variables: box, result: result, executionContext: executionContext)
         installCookie(in: context)
-        installJavaImporterCompatibility(in: context)
+        JavaRuntimeCompatibility.install(in: context, maximumBytes: maximumResultLength) { method, url, bytes, headers, timeout in
+            try self.loadDirectJavaScriptRequest(
+                method: method, rawURL: url,
+                body: bytes,
+                headers: headers, timeoutValue: timeout * 1_000,
+                executionContext: executionContext, followRedirects: true
+            )
+        }
         installSource(in: context, source: executionContext.source, variables: box)
         installBook(in: context, book: executionContext.book)
         if let bookRefresher, let book = executionContext.book {
@@ -482,20 +491,22 @@ public struct JavaScriptRuleEvaluator: Sendable {
               };
             })();
             """)
+        let budget = try JavaScriptExecutionBudget(context: context, cancellationCheck: executionContext.checkCancellation)
 
-        if let library = executionContext.source?.jsLib?.trimmingCharacters(in: .whitespacesAndNewlines),
+        if let library = executionContext.source?.jsLib,
            !library.isEmpty {
-            guard library.utf8.count <= maximumScriptLength else {
+            guard library.utf8.count <= Self.maximumLibraryLength else {
                 throw RuleEngineError.resourceLimit(rule: library, detail: "书源 jsLib 超过长度上限")
             }
-            try rejectUnboundedExecution(library)
-            context.evaluateScript(library)
+            context.evaluateScript(try budget.prepare(library))
+            try budget.check()
             if let exceptionMessage {
                 throw RuleEngineError.malformedRule(rule: library, detail: "书源 jsLib 执行失败：\(exceptionMessage)")
             }
         }
 
-        let evaluated = context.evaluateScript(script)
+        let evaluated = context.evaluateScript(try budget.prepare(script))
+        try budget.check()
         if let exceptionMessage {
             throw RuleEngineError.malformedRule(rule: script, detail: "JavaScript 执行失败：\(exceptionMessage)")
         }
@@ -623,66 +634,6 @@ public struct JavaScriptRuleEvaluator: Sendable {
               };
             })();
             """)
-    }
-
-    private func installJavaImporterCompatibility(in context: JSContext) {
-        let utf8Bytes: @convention(block) (String) -> [Int] = { value in
-            Data(value.utf8).map { Int(Int8(bitPattern: $0)) }
-        }
-        let utf8String: @convention(block) (Any?) -> String = { value in
-            String(decoding: Self.byteData(from: value), as: UTF8.self)
-        }
-        let maximumBytes = maximumResultLength
-        let aesCBC: @convention(block) (Int, Any?, Any?, Any?) -> [Int]? = { operation, keyValue, ivValue, dataValue in
-            let key = Self.byteData(from: keyValue)
-            let iv = Self.byteData(from: ivValue)
-            let input = Self.byteData(from: dataValue)
-            guard [1, 2].contains(operation), [16, 24, 32].contains(key.count),
-                  iv.count == kCCBlockSizeAES128, input.count <= maximumBytes else { return nil }
-            var output = [UInt8](repeating: 0, count: input.count + kCCBlockSizeAES128)
-            let capacity = output.count
-            var written = 0
-            let status = key.withUnsafeBytes { keyBytes in
-                iv.withUnsafeBytes { ivBytes in
-                    input.withUnsafeBytes { inputBytes in
-                        CCCrypt(operation == 1 ? CCOperation(kCCEncrypt) : CCOperation(kCCDecrypt),
-                                CCAlgorithm(kCCAlgorithmAES), CCOptions(kCCOptionPKCS7Padding),
-                                keyBytes.baseAddress, key.count, ivBytes.baseAddress,
-                                inputBytes.baseAddress, input.count, &output, capacity, &written)
-                    }
-                }
-            }
-            guard status == kCCSuccess else { return nil }
-            return output.prefix(written).map { Int(Int8(bitPattern: $0)) }
-        }
-        let base64EncodeBytes: @convention(block) (Any?) -> String = { value in
-            Self.byteData(from: value).base64EncodedString()
-        }
-        let base64DecodeBytes: @convention(block) (String) -> [Int] = { value in
-            guard let data = Data(base64Encoded: value) else { return [] }
-            return data.map { Int(Int8(bitPattern: $0)) }
-        }
-        let hexEncodeBytes: @convention(block) (Any?) -> String = { value in
-            Self.byteData(from: value).map { String(format: "%02X", $0) }.joined()
-        }
-        let hmacSHA1: @convention(block) (Any?, Any?) -> [Int] = { keyValue, dataValue in
-            let key = SymmetricKey(data: Self.byteData(from: keyValue))
-            let authentication = HMAC<Insecure.SHA1>.authenticationCode(
-                for: Self.byteData(from: dataValue),
-                using: key
-            )
-            return authentication.map { Int(Int8(bitPattern: $0)) }
-        }
-        let formURLEncode: @convention(block) (String) -> String = { Self.formURLEncode($0) }
-        context.setObject(utf8Bytes, forKeyedSubscript: "__legadoUTF8Bytes" as NSString)
-        context.setObject(utf8String, forKeyedSubscript: "__legadoUTF8String" as NSString)
-        context.setObject(aesCBC, forKeyedSubscript: "__legadoAESCBC" as NSString)
-        context.setObject(base64EncodeBytes, forKeyedSubscript: "__legadoBase64EncodeBytes" as NSString)
-        context.setObject(base64DecodeBytes, forKeyedSubscript: "__legadoBase64DecodeBytes" as NSString)
-        context.setObject(hexEncodeBytes, forKeyedSubscript: "__legadoHexEncodeBytes" as NSString)
-        context.setObject(hmacSHA1, forKeyedSubscript: "__legadoHmacSHA1" as NSString)
-        context.setObject(formURLEncode, forKeyedSubscript: "__legadoFormURLEncode" as NSString)
-        context.evaluateScript(Self.javaImporterBootstrap)
     }
 
     private func installJavaBlocks(
@@ -847,7 +798,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
                 let response = try self.loadDirectJavaScriptRequest(
                     method: method,
                     rawURL: rawURL,
-                    body: body.map { Self.stringify($0) },
+                    body: method == "POST" ? body.map { Data(Self.stringify($0).utf8) } : nil,
                     headers: Self.headerMap(headers),
                     timeoutValue: timeout,
                     executionContext: try currentContext()
@@ -1022,11 +973,13 @@ public struct JavaScriptRuleEvaluator: Sendable {
     private func loadDirectJavaScriptRequest(
         method: String,
         rawURL: String,
-        body: String?,
+        body: Data?,
         headers: [String: String],
         timeoutValue: Any?,
-        executionContext: RuleExecutionContext
+        executionContext: RuleExecutionContext,
+        followRedirects: Bool = false
     ) throws -> HTTPResponse {
+        try executionContext.checkCancellation()
         let baseText = executionContext.baseURL.isEmpty
             ? executionContext.source?.bookSourceUrl ?? ""
             : executionContext.baseURL
@@ -1045,9 +998,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
             requestHeaders["User-Agent"] = ApplicationSettingsStore.shared.settings.effectiveUserAgent
         }
         requestHeaders.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
-        if method.caseInsensitiveCompare("POST") == .orderedSame {
-            request.httpBody = Data((body ?? "").utf8)
-        }
+        request.httpBody = body
         if executionContext.source?.enabledCookieJar == true {
             let stored = LegadoCookieStore.shared.cookieHeader(for: rawURL)
             let explicit = request.value(forHTTPHeaderField: "Cookie") ?? ""
@@ -1056,10 +1007,11 @@ public struct JavaScriptRuleEvaluator: Sendable {
         }
         let response: HTTPResponse
         if let redirectLoader = networkLoader as? any JavaScriptRedirectNetworkLoading {
-            response = try redirectLoader.load(request, followRedirects: false)
+            response = try redirectLoader.load(request, followRedirects: followRedirects)
         } else {
             response = try networkLoader.load(request)
         }
+        try executionContext.checkCancellation()
         if let cookie = response.headers.first(where: { $0.key.caseInsensitiveCompare("Set-Cookie") == .orderedSame })?.value {
             LegadoCookieStore.shared.setCookie(cookie, for: response.finalURL.absoluteString)
         }
@@ -1589,14 +1541,6 @@ public struct JavaScriptRuleEvaluator: Sendable {
         return absolute.absoluteString
     }
 
-    private func rejectUnboundedExecution(_ script: String) throws {
-        let compact = script.replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression).lowercased()
-        let rejected = ["while(true)", "while(1)", "for(;;)", "eval(", "functionconstructor("]
-        if let token = rejected.first(where: compact.contains) {
-            throw RuleEngineError.resourceLimit(rule: script, detail: "JavaScript 包含未受控执行结构：\(token)")
-        }
-    }
-
     private static func stringify(_ value: Any?) -> String {
         guard let value else { return "" }
         if let value = value as? String { return value }
@@ -1623,194 +1567,6 @@ public struct JavaScriptRuleEvaluator: Sendable {
             UInt8(String(characters[index ... index + 1]), radix: 16)
         }
     }
-
-    private static func byteData(from value: Any?) -> Data {
-        let values: [Any]
-        if let value = value as? [Any] {
-            values = value
-        } else if let value = value as? NSArray {
-            values = value.map { $0 }
-        } else {
-            return Data()
-        }
-        return Data(values.compactMap { item in
-            if let number = item as? NSNumber { return UInt8(truncatingIfNeeded: number.intValue) }
-            if let number = Int(stringify(item)) { return UInt8(truncatingIfNeeded: number) }
-            return nil
-        })
-    }
-
-    private static let javaImporterBootstrap = #"""
-        (function (global) {
-          'use strict';
-          var NativeString = global.String;
-          global.__legadoUnboxString = function (value) {
-            return Object.prototype.toString.call(value) === '[object String]' ? NativeString(value) : value;
-          };
-          function javaClass(name, value) {
-            Object.defineProperty(value, '__javaSimpleName', { value: name });
-            return Object.freeze(value);
-          }
-          function checkedBytes(value) {
-            if (!Array.isArray(value)) throw new TypeError('Java byte[] required');
-            return value;
-          }
-          function JavaString(value) {
-            var text = new NativeString(Array.isArray(value) ? __legadoUTF8String(value) : (value == null ? '' : value));
-            Object.defineProperty(text, 'getBytes', {
-              value: function (charset) {
-                if (charset && !/^utf-?8$/i.test(NativeString(charset))) {
-                  throw new Error('Unsupported charset: ' + charset);
-                }
-                return __legadoUTF8Bytes(NativeString(this));
-              }
-            });
-            return text;
-          }
-          function SecretKeySpec(bytes, algorithm) {
-            if (!(this instanceof SecretKeySpec)) return new SecretKeySpec(bytes, algorithm);
-            this.key = checkedBytes(bytes).slice();
-            this.algorithm = NativeString(algorithm || '');
-            Object.freeze(this.key);
-            Object.freeze(this);
-          }
-          function IvParameterSpec(bytes) {
-            if (!(this instanceof IvParameterSpec)) return new IvParameterSpec(bytes);
-            this.bytes = checkedBytes(bytes).slice();
-            if (this.bytes.length !== 16) throw new Error('AES IV must contain 16 bytes');
-            Object.freeze(this.bytes);
-            Object.freeze(this);
-          }
-          var Cipher = javaClass('Cipher', {
-            ENCRYPT_MODE: 1,
-            DECRYPT_MODE: 2,
-            getInstance: function (algorithm) {
-              if (NativeString(algorithm).toUpperCase() !== 'AES/CBC/PKCS5PADDING') {
-                throw new Error('Unsupported Cipher algorithm: ' + algorithm);
-              }
-              var key = null, iv = null, operation = null;
-              return {
-                init: function (mode, spec, parameters) {
-                  if ((mode !== 1 && mode !== 2) || !(spec instanceof SecretKeySpec) ||
-                      spec.algorithm.toUpperCase() !== 'AES' || !(parameters instanceof IvParameterSpec)) {
-                    throw new TypeError('AES key, IV and cipher mode required');
-                  }
-                  operation = mode; key = spec.key; iv = parameters.bytes;
-                },
-                doFinal: function (bytes) {
-                  if (key === null) throw new Error('Cipher not initialized');
-                  var result = __legadoAESCBC(operation, key, iv, checkedBytes(bytes));
-                  if (!Array.isArray(result)) throw new Error('AES/CBC operation failed');
-                  return result;
-                }
-              };
-            }
-          });
-          var Mac = javaClass('Mac', {
-            getInstance: function (algorithm) {
-              if (NativeString(algorithm).toUpperCase() !== 'HMACSHA1') {
-                throw new Error('Unsupported Mac algorithm: ' + algorithm);
-              }
-              var key = null;
-              return {
-                init: function (spec) {
-                  if (!(spec instanceof SecretKeySpec) || spec.algorithm.toUpperCase() !== 'HMACSHA1') {
-                    throw new TypeError('HmacSHA1 SecretKeySpec required');
-                  }
-                  key = spec.key;
-                },
-                doFinal: function (bytes) {
-                  if (key === null) throw new Error('Mac not initialized');
-                  return __legadoHmacSHA1(key, checkedBytes(bytes));
-                }
-              };
-            }
-          });
-          javaClass('SecretKeySpec', SecretKeySpec);
-          javaClass('IvParameterSpec', IvParameterSpec);
-          javaClass('String', JavaString);
-          var Base64 = javaClass('Base64', {
-            DEFAULT: 0,
-            NO_WRAP: 2,
-            encodeToString: function (bytes) { return __legadoBase64EncodeBytes(checkedBytes(bytes)); },
-            decode: function (value) { return __legadoBase64DecodeBytes(NativeString(value)); },
-            getDecoder: function () { return Object.freeze({ decode: this.decode }); },
-            getEncoder: function () { return Object.freeze({ encodeToString: this.encodeToString }); }
-          });
-          var Arrays = javaClass('Arrays', {
-            copyOfRange: function (bytes, from, to) {
-              checkedBytes(bytes);
-              if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || from > bytes.length || to < from || to - from > 2097152) {
-                throw new RangeError('Invalid byte array range');
-              }
-              var copied = bytes.slice(from, to);
-              while (copied.length < to - from) copied.push(0);
-              return copied;
-            }
-          });
-          var URLEncoder = javaClass('URLEncoder', {
-            encode: function (value, charset) {
-              if (charset && !/^utf-?8$/i.test(NativeString(charset))) {
-                throw new Error('Unsupported charset: ' + charset);
-              }
-              return __legadoFormURLEncode(NativeString(value));
-            }
-          });
-          var DatatypeConverter = javaClass('DatatypeConverter', {
-            printBase64Binary: function (bytes) { return __legadoBase64EncodeBytes(checkedBytes(bytes)); },
-            parseBase64Binary: function (value) { return __legadoBase64DecodeBytes(NativeString(value)); },
-            printHexBinary: function (bytes) { return __legadoHexEncodeBytes(checkedBytes(bytes)); }
-          });
-          var packages = {
-            javax: {
-              crypto: { Mac: Mac, Cipher: Cipher, spec: { SecretKeySpec: SecretKeySpec, IvParameterSpec: IvParameterSpec } },
-              xml: { bind: { DatatypeConverter: DatatypeConverter } }
-            },
-            java: { net: { URLEncoder: URLEncoder }, lang: { String: JavaString }, util: { Base64: Base64, Arrays: Arrays } },
-            android: { util: { Base64: Base64 } }
-          };
-          Object.freeze(packages.javax.crypto.spec);
-          Object.freeze(packages.javax.crypto);
-          Object.freeze(packages.javax.xml.bind);
-          Object.freeze(packages.javax.xml);
-          Object.freeze(packages.javax);
-          Object.freeze(packages.java.net);
-          Object.freeze(packages.java.lang);
-          Object.freeze(packages.java.util);
-          Object.freeze(packages.java);
-          Object.freeze(packages.android.util);
-          Object.freeze(packages.android);
-          global.Packages = Object.freeze(packages);
-          global.JavaImporter = Object.freeze(function () {
-            var imported = Object.create(null);
-            var allowedPackages = [packages.java.lang, packages.java.net, packages.java.util,
-              packages.javax.crypto, packages.javax.crypto.spec, packages.javax.xml.bind, packages.android.util];
-            function addClass(value) {
-              if (!value || typeof value.__javaSimpleName !== 'string') throw new TypeError('Unsupported Java class import');
-              if (!Object.prototype.hasOwnProperty.call(imported, value.__javaSimpleName)) {
-                Object.defineProperty(imported, value.__javaSimpleName, { value: value, enumerable: true });
-              }
-            }
-            function addPackage(value) {
-              if (allowedPackages.indexOf(value) < 0) throw new TypeError('Unsupported Java package import');
-              Object.keys(value).forEach(function (name) {
-                if (value[name] && typeof value[name].__javaSimpleName === 'string') addClass(value[name]);
-              });
-            }
-            Object.defineProperty(imported, 'importPackage', { value: function () {
-              for (var i = 0; i < arguments.length; i++) addPackage(arguments[i]);
-            }});
-            Object.defineProperty(imported, 'importClass', { value: function () {
-              for (var i = 0; i < arguments.length; i++) addClass(arguments[i]);
-            }});
-            for (var index = 0; index < arguments.length; index++) {
-              var value = arguments[index];
-              if (allowedPackages.indexOf(value) >= 0) addPackage(value); else addClass(value);
-            }
-            return imported;
-          });
-        })(this);
-        """#
 
     private static func formURLEncode(_ value: String) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._*"))
