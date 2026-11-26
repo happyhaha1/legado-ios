@@ -417,13 +417,38 @@ public final class URLSessionHTTPTransport: ProxyHTTPTransport, StreamingHTTPTra
     private func rawData(for request: URLRequest, session: URLSession) async throws -> HTTPResponse {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, let url = http.url else { throw HTTPClientError.nonHTTPResponse }
-        return .init(data: data, statusCode: http.statusCode, headers: Self.headers(from: http), finalURL: url)
+        return .init(data: data, statusCode: http.statusCode, headers: Self.headers(from: http, body: data), finalURL: url)
     }
 
-    private static func headers(from response: HTTPURLResponse) -> [String: String] {
-        response.allHeaderFields.reduce(into: [:]) { result, entry in
+    /// URLSession inflates `Content-Encoding: gzip` itself but keeps the header, while book
+    /// sources read that header and gunzip the body by hand. A decoded body must therefore not
+    /// claim to be encoded, or the script dies with `invalid gzip stream`.
+    static func headers(from response: HTTPURLResponse, body: Data) -> [String: String] {
+        var headers = response.allHeaderFields.reduce(into: [String: String]()) { result, entry in
             result[String(describing: entry.key)] = String(describing: entry.value)
         }
+        dropDecodedContentEncoding(in: &headers, body: body)
+        return headers
+    }
+
+    static func dropDecodedContentEncoding(in headers: inout [String: String], body: Data) {
+        guard let key = headers.keys.first(where: { $0.caseInsensitiveCompare("Content-Encoding") == .orderedSame }),
+              let value = headers[key]?.lowercased(),
+              value.contains("gzip"),
+              body.starts(with: [0x1F, 0x8B]) == false else { return }
+        headers.removeValue(forKey: key)
+    }
+
+    /// Streaming responses cannot inspect their body first, and `URLSession` decodes
+    /// `Content-Encoding` for `bytes(for:)` too, so the claim never describes the chunks.
+    static func headers(from response: HTTPURLResponse) -> [String: String] {
+        var headers = response.allHeaderFields.reduce(into: [String: String]()) { result, entry in
+            result[String(describing: entry.key)] = String(describing: entry.value)
+        }
+        if let key = headers.keys.first(where: { $0.caseInsensitiveCompare("Content-Encoding") == .orderedSame }) {
+            headers.removeValue(forKey: key)
+        }
+        return headers
     }
 }
 

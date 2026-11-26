@@ -12,6 +12,7 @@
 - 书源共享脚本 `jsLib` 的长度上限独立提高到 2 MiB，单条 JavaScript 规则仍限 64 KiB；改用循环与函数入口的执行预算检查，支持正常终止的 `for(;;)`，并为动态脚本共享超时、步数与取消预算。
 - 扩展书源 Java 兼容层：支持大整数模幂、MD5/SHA-512、AES/CBC 无填充、UTF-8/ISO-8859-1 字节转换、GZIP 内存流及经过现有网络加载器的 URLConnection 请求。
 - 正文规则为脚本时，章节页请求失败不再让整章失败：脚本仍按章节地址执行，JavaScript 规则可用 `result` 读取页面内容，也可自行请求私有接口获取正文。
+- 修复压缩响应被系统自动解压后仍保留 `Content-Encoding: gzip` 标记，导致书源脚本自行解压时报 `IOException: invalid gzip stream` 的问题。
 
 ## 0.1.16（2026-11-23，构建 30）
 
