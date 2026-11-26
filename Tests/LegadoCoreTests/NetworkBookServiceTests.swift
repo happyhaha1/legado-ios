@@ -463,4 +463,38 @@ struct NetworkBookServiceTests {
             try await JavaScriptRuleEvaluator(maximumScriptLength: 4).formatChapterTitles(script: "title", chapters: chapters)
         }
     }
+
+    @Test func scriptDetailAndTocStillLoadWhenTheirPageIsUnavailable() async {
+        let base = "https://reader.example.test"
+        let transport = BookFlowStatusTransport(pages: [:], statusCode: 404)
+        var source = BookSource(bookSourceUrl: base, bookSourceName: "脚本目录")
+        var info = BookInfoRule()
+        info.`init` = #"@js:JSON.parse('{}')"#
+        info.canReName = "1"
+        info.name = "@js:'脚本书名'"
+        info.author = "@js:'脚本作者'"
+        info.tocUrl = "@js:'https://toc.example.test/book/' + String(baseUrl).split('/').pop()"
+        source.ruleBookInfo = info
+        var toc = TocRule()
+        toc.chapterList = #"@js:[JSON.stringify({name:'第一章',url:'/c/1'}),JSON.stringify({name:'第二章',url:'/c/2'})]"#
+        toc.chapterName = "$.name"
+        toc.chapterUrl = "$.url"
+        source.ruleToc = toc
+        let searchBook = SearchBook(
+            bookURL: base + "/page/123456789012345", origin: base, originName: source.bookSourceName,
+            type: 0, name: "搜索书名", author: "搜索作者"
+        )
+        let service = NetworkBookService(transport: transport)
+
+        let detail = await service.loadDetail(searchBook: searchBook, source: source)
+        #expect(detail.book.name == "脚本书名")
+        #expect(detail.book.author == "脚本作者")
+        #expect(detail.book.tocUrl == "https://toc.example.test/book/123456789012345")
+        #expect(detail.diagnostics.map(\.code) == ["detail.page_unavailable"])
+        #expect(detail.diagnostics.first?.severity == .warning)
+
+        let chapters = await service.loadChapters(book: detail.book, source: source)
+        #expect(chapters.chapters.map(\.title) == ["第一章", "第二章"])
+        #expect(chapters.diagnostics.map(\.code) == ["toc.page_unavailable"])
+    }
 }

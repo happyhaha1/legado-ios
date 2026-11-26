@@ -207,15 +207,25 @@ public struct NetworkBookService: Sendable {
                 code: "detail.configuration", message: "书源缺少详情规则", rule: searchBook.bookURL
             )])
         }
+        let response: HTTPResponse
+        var pageDiagnostics: [RuleDiagnostic] = []
         do {
-            let response = try await request(
+            response = try await request(
                 searchBook.bookURL, source: source, stage: .detail,
                 context: .init(variables: searchBook.variables, source: source, book: book)
             )
-            return await analyzeDetail(response: response, book: book, source: source)
         } catch {
-            return .init(book: book, diagnostics: [diagnostic(error, stage: "detail", rule: searchBook.bookURL)])
+            guard let fallback = Self.scriptPageFallback(
+                error, pageURL: searchBook.bookURL, code: "detail.page_unavailable",
+                isScript: Self.prefetchIsOptional(source.ruleBookInfo?.`init`)
+            ) else {
+                return .init(book: book, diagnostics: [diagnostic(error, stage: "detail", rule: searchBook.bookURL)])
+            }
+            response = fallback.response
+            pageDiagnostics = [fallback.diagnostic]
         }
+        let report = await analyzeDetail(response: response, book: book, source: source)
+        return .init(book: report.book, diagnostics: pageDiagnostics + report.diagnostics)
     }
 
     /// Parse an already fetched page so search/explore redirects use the same
@@ -389,17 +399,30 @@ public struct NetworkBookService: Sendable {
             if nonempty(updated.tocUrl) == nil { updated.tocUrl = updated.bookUrl }
             return .init(book: updated)
         }
-        let response = try await request(book.bookUrl, source: source, stage: .detail,
+        let response: HTTPResponse
+        var pageDiagnostics: [RuleDiagnostic] = []
+        do {
+            response = try await request(book.bookUrl, source: source, stage: .detail,
                                          context: .init(variables: decodeVariables(book.variable), source: source, book: book))
-        try Task.checkCancellation()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            guard let fallback = Self.scriptPageFallback(
+                error, pageURL: book.bookUrl, code: "detail.page_unavailable",
+                isScript: Self.prefetchIsOptional(source.ruleBookInfo?.`init`)
+            ) else { throw error }
+            response = fallback.response
+            pageDiagnostics = [fallback.diagnostic]
+        }
         var effectiveSource = source
         if !canRename { effectiveSource.ruleBookInfo?.canReName = nil }
         // An explicit refresh must replace a rotating TOC address, even when
         // the new detail rule falls back to the detail page itself.
         var initial = book
         initial.tocUrl = ""
-        let report = await analyzeDetail(response: response, book: initial, source: effectiveSource)
-        try Task.checkCancellation()
+        let analyzed = await analyzeDetail(response: response, book: initial, source: effectiveSource)
+        var report = analyzed
+        report.diagnostics = pageDiagnostics + analyzed.diagnostics
         if report.diagnostics.contains(where: { $0.severity == .error }) {
             throw BookUpdatePreparationError(diagnostics: report.diagnostics)
         }
@@ -437,13 +460,25 @@ public struct NetworkBookService: Sendable {
             queue.removeFirst()
             guard requested.insert(pageURL).inserted else { continue }
             do {
-                let response = try await request(
-                    pageURL,
-                    source: source,
-                    stage: .toc,
-                    baseURL: URL(string: book.bookUrl),
-                    context: .init(variables: sharedContext.variables, source: source, book: book)
-                )
+                let response: HTTPResponse
+                do {
+                    response = try await request(
+                        pageURL,
+                        source: source,
+                        stage: .toc,
+                        baseURL: URL(string: book.bookUrl),
+                        context: .init(variables: sharedContext.variables, source: source, book: book)
+                    )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    guard let fallback = Self.scriptPageFallback(
+                        error, pageURL: pageURL, code: "toc.page_unavailable",
+                        isScript: Self.isScriptRule(listRule)
+                    ) else { throw error }
+                    diagnostics.append(fallback.diagnostic)
+                    response = fallback.response
+                }
                 let canonicalURL = response.finalURL.absoluteString
                 guard visited.insert(pageIdentity(pageURL, finalURL: canonicalURL)).inserted else { continue }
                 let document = PageDocument(response: response)
@@ -952,6 +987,34 @@ public struct NetworkBookService: Sendable {
     private static func isScriptRule(_ rule: String) -> Bool {
         let lowercased = rule.lowercased()
         return lowercased.hasPrefix("@js:") || lowercased.hasPrefix("<js>")
+    }
+
+    private struct ScriptPageFallback {
+        let response: HTTPResponse
+        let diagnostic: RuleDiagnostic
+    }
+
+    /// A script detail/toc rule builds its own document, so the fetched page is
+    /// only an address holder: a failed fetch must not abort the parse.
+    private static func prefetchIsOptional(_ initRule: String?) -> Bool {
+        guard var rule = initRule else { return false }
+        rule = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rule.hasPrefix("-") || rule.hasPrefix("+") { rule.removeFirst() }
+        return isScriptRule(rule)
+    }
+
+    private static func scriptPageFallback(
+        _ failure: Error, pageURL: String, code: String, isScript: Bool
+    ) -> ScriptPageFallback? {
+        guard isScript, let url = URL(string: pageURL) else { return nil }
+        return ScriptPageFallback(
+            response: HTTPResponse(data: Data(), statusCode: 200, headers: [:], finalURL: url),
+            diagnostic: .init(
+                severity: .warning, code: code,
+                message: "页面无法访问，继续执行脚本规则：\(failure.localizedDescription)",
+                rule: pageURL
+            )
+        )
     }
 
     private func diagnostic(_ error: Error, stage: String, rule: String) -> RuleDiagnostic {
