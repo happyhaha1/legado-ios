@@ -55,23 +55,7 @@ struct BookDetailView: View {
                         model.toggleCanUpdate()
                         Task { await saveCurrentBook() }
                     }
-                    Button("刷新", systemImage: "arrow.clockwise") {
-                        Task {
-                            let requestedBook = model.book
-                            let oldURL = model.book.bookUrl
-                            let wasInLibrary = library.contains(model.book)
-                            await model.refresh(sources: sourceLibrary.sources, persistDirectory: false, commitSourceSwitch: { report in
-                                guard wasInLibrary else { return true }
-                                return await library.commitSourceSwitch(oldBookURL: oldURL, report: report)
-                            }, commitPreparedUpdate: { report in
-                                guard wasInLibrary else { return true }
-                                return await library.commitPreparedUpdate(requestedBook: requestedBook, report: report)
-                            })
-                            if wasInLibrary, oldURL == model.book.bookUrl, model.state == .ready {
-                                await saveLoadedDirectory()
-                            }
-                        }
-                    }
+                    Button("刷新", systemImage: "arrow.clockwise") { refreshDirectory() }
                     if model.source.loginUrl?.isEmpty == false {
                         NavigationLink {
                             SourceLoginView(source: model.source)
@@ -289,8 +273,9 @@ struct BookDetailView: View {
             if model.state == .loading || model.state == .idle {
                 HStack { Spacer(); ProgressView("正在解析目录…"); Spacer() }.padding(.vertical, 28)
             } else if model.state == .findingSource {
-                HStack { Spacer(); ProgressView("当前源不可用，正在自动寻找可用源…"); Spacer() }
+                HStack { Spacer(); ProgressView("当前源没有解析到目录，正在寻找其他可用源…"); Spacer() }
                     .padding(.vertical, 28)
+                emptyDirectoryRecovery
             } else if model.state == .failed {
                 ReadingUnavailableView(
                     "没有找到可用目录",
@@ -298,6 +283,7 @@ struct BookDetailView: View {
                     description: Text("已自动尝试其他可搜索书源，可稍后刷新重试或手动换源。")
                 )
                 .padding(.vertical, 12)
+                emptyDirectoryRecovery
             } else {
                 ForEach(Array(model.chapters.filter { !$0.isVolume }.prefix(8).enumerated()), id: \.element.id) { offset, chapter in
                     if offset > 0 { Divider() }
@@ -336,6 +322,60 @@ struct BookDetailView: View {
                             .padding(.vertical, 10)
                     }
                 }
+            }
+        }
+    }
+
+    /// 目录为空时暴露书源报出的真实原因（网络、脚本、解析），避免只看到笼统的“源不可用”。
+    @ViewBuilder
+    private var emptyDirectoryRecovery: some View {
+        let messages = emptyDirectoryMessages
+        if !messages.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(messages, id: \.self) { message in
+                    Label {
+                        Text(message).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle").font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 8)
+        }
+        Button("重试加载目录", systemImage: "arrow.clockwise") { refreshDirectory() }
+            .buttonStyle(.bordered)
+            .frame(maxWidth: .infinity)
+            .padding(.bottom, 10)
+    }
+
+    private var emptyDirectoryMessages: [String] {
+        var seen = Set<String>()
+        var messages: [String] = []
+        for diagnostic in model.diagnostics where diagnostic.severity == .error {
+            guard seen.insert(diagnostic.message).inserted else { continue }
+            messages.append(diagnostic.message)
+            if messages.count == 3 { break }
+        }
+        return messages
+    }
+
+    private func refreshDirectory() {
+        Task {
+            let requestedBook = model.book
+            let oldURL = model.book.bookUrl
+            let wasInLibrary = library.contains(model.book)
+            await model.refresh(sources: sourceLibrary.sources, persistDirectory: false, commitSourceSwitch: { report in
+                guard wasInLibrary else { return true }
+                return await library.commitSourceSwitch(oldBookURL: oldURL, report: report)
+            }, commitPreparedUpdate: { report in
+                guard wasInLibrary else { return true }
+                return await library.commitPreparedUpdate(requestedBook: requestedBook, report: report)
+            })
+            if wasInLibrary, oldURL == model.book.bookUrl, model.state == .ready {
+                await saveLoadedDirectory()
             }
         }
     }
