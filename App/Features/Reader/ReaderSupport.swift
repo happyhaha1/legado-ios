@@ -477,7 +477,7 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
     let showsControls: Bool
     let onDuoChanged: (Bool) -> Void
     @ViewBuilder let content: (DuoNovelPageLayout?) -> Content
-    @ViewBuilder let controls: () -> Controls
+    @ViewBuilder let controls: (_ usesFloatingProgress: Bool) -> Controls
 
     @Environment(\.displayScale) private var displayScale
     @State private var traits = WindowTraits()
@@ -494,6 +494,7 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
             let division = windowGeometry?.division ?? traits.hinge?.frame
             let divisionActive = windowGeometry?.division != nil
                 ? windowGeometry?.divisionActive == true : traits.hinge?.isActive == true
+            let isCover = display == .cover
             let isDuo = !full.isEmpty && (traits.verticalBar || division != nil || display != nil)
             Group {
                 if isDuo {
@@ -502,7 +503,7 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
                         ? CGRect(x: window.width / 2, y: 0, width: 0, height: window.height) : nil
                     let layout = DuoNovelPageLayout(size: window, hinge: division ?? flatFold,
                                                    hingeActive: divisionActive,
-                                                   occlusions: readingOcclusions(cover: display == .cover, size: window), homeInset: traits.homeInset,
+                                                   occlusions: readingOcclusions(cover: isCover, size: window), homeInset: traits.homeInset,
                                                    mode: mode, allowsSpread: allowsSpread, minimumPageWidth: minimumPageWidth)
                     ZStack(alignment: .topLeading) {
                         content(layout)
@@ -511,7 +512,13 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
                         if showsControls {
                             let panel = (layout.lowerPanel ?? layout.reading).intersection(safe)
                             if !panel.isNull, !panel.isEmpty {
-                                controls()
+                                controls(true)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 9)
+                                    .frame(maxWidth: 560)
+                                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24))
+                                    .padding(.horizontal, 12)
+                                    .padding(.bottom, max(8, layout.footerInset - (layout.reading.maxY - panel.maxY)))
                                     .frame(width: panel.width)
                                     .frame(height: panel.height, alignment: .bottom)
                                     .position(x: panel.midX - safe.minX, y: panel.midY - safe.minY)
@@ -520,8 +527,9 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
                     }
                     .frame(width: safe.width, height: safe.height)
                     .toolbar(removing: .title)
+                    .scrollEdgeEffectHidden(true, for: .bottom)
                 } else {
-                    content(nil).readerWindowLayout(showsControls: showsControls, controls: controls)
+                    content(nil).readerWindowLayout(showsControls: showsControls) { controls(false) }
                 }
             }
             .onChange(of: isDuo, initial: true) { _, value in onDuoChanged(value) }
@@ -698,11 +706,43 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
     }
 }
 
+struct ReaderProgressRow<Track: View>: View {
+    let previousLabel: String
+    let nextLabel: String
+    let onPrevious: (() -> Void)?
+    let onNext: (() -> Void)?
+    @ViewBuilder let track: () -> Track
+
+    var body: some View {
+        HStack(spacing: 8) {
+            arrow("chevron.backward", label: previousLabel, action: onPrevious)
+            track().frame(minHeight: 44)
+            arrow("chevron.forward", label: nextLabel, action: onNext)
+        }
+    }
+
+    private func arrow(_ icon: String, label: String, action: (() -> Void)?) -> some View {
+        Button { action?() } label: {
+            Image(systemName: icon)
+                .font(.system(size: 17, weight: .medium))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(action == nil)
+        .opacity(action == nil ? 0.35 : 1)
+        .accessibilityLabel(label)
+    }
+}
+
 struct ReaderChapterSlider: View {
     let directory: ReaderChapterDirectory
     let currentNumber: Int
     let progress: Double
     let onSelect: (Int) -> Void
+    var floatingTitle: String? = nil
+    var onPrevious: (() -> Void)? = nil
+    var onNext: (() -> Void)? = nil
     @State private var previewNumber: Int?
 
     var body: some View {
@@ -715,6 +755,10 @@ struct ReaderChapterSlider: View {
                         .foregroundStyle(.primary)
                     Spacer(minLength: 0)
                     Text("\(previewNumber)/\(count)")
+                } else if let floatingTitle {
+                    Text(floatingTitle).foregroundStyle(.primary)
+                    Spacer(minLength: 8)
+                    Text(progress, format: .percent.precision(.fractionLength(0)))
                 } else {
                     Text("第 \(currentNumber) 章 / 共 \(count) 章")
                     Spacer(minLength: 0)
@@ -724,30 +768,41 @@ struct ReaderChapterSlider: View {
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
             .lineLimit(1)
-            if count > 1 {
-                Slider(value: Binding(
-                    get: { Double(max(number, 1)) },
-                    set: { previewNumber = Int($0.rounded()) }
-                ), in: 1...Double(count), step: 1) { editing in
-                    if !editing, let previewNumber {
-                        self.previewNumber = nil
-                        select(previewNumber)
-                    }
-                }
-                .tint(ReadingTheme.accent)
-                .accessibilityLabel("章节跳转")
-                .accessibilityValue("第 \(number) 章，共 \(count) 章")
-                .accessibilityIdentifier("reader.chapterSlider")
-                .accessibilityAdjustableAction { direction in
-                    switch direction {
-                    case .increment: select(currentNumber + 1)
-                    case .decrement: select(currentNumber - 1)
-                    @unknown default: break
-                    }
+            if floatingTitle != nil {
+                ReaderProgressRow(previousLabel: "上一章", nextLabel: "下一章",
+                                  onPrevious: onPrevious, onNext: onNext) {
+                    track(count: count, number: number)
                 }
             } else {
-                ProgressView(value: progress).tint(ReadingTheme.accent)
+                track(count: count, number: number)
             }
+        }
+    }
+
+    @ViewBuilder private func track(count: Int, number: Int) -> some View {
+        if count > 1 {
+            Slider(value: Binding(
+                get: { Double(max(number, 1)) },
+                set: { previewNumber = Int($0.rounded()) }
+            ), in: 1...Double(count), step: 1) { editing in
+                if !editing, let previewNumber {
+                    self.previewNumber = nil
+                    select(previewNumber)
+                }
+            }
+            .tint(floatingTitle == nil ? ReadingTheme.accent : .primary)
+            .accessibilityLabel("章节跳转")
+            .accessibilityValue("第 \(number) 章，共 \(count) 章")
+            .accessibilityIdentifier("reader.chapterSlider")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: select(currentNumber + 1)
+                case .decrement: select(currentNumber - 1)
+                @unknown default: break
+                }
+            }
+        } else {
+            ProgressView(value: progress).tint(floatingTitle == nil ? ReadingTheme.accent : .primary)
         }
     }
 

@@ -53,6 +53,29 @@ final class ReaderPagingGeometryTests: XCTestCase {
         }
     }
 
+    func testSpreadFitsAWholeLineWhenOnlyItsTrailingGapExtendsPastThePage() throws {
+        let view = UITextView(frame: CGRect(x: 0, y: 0, width: 250, height: 300))
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 24
+        let text = String(repeating: "完整正文换行后仍可读。", count: 40)
+        view.attributedText = NSAttributedString(string: text, attributes: [
+            .font: UIFont.systemFont(ofSize: 28), .paragraphStyle: style
+        ])
+        let manager = view.layoutManager
+        manager.ensureLayout(for: view.textContainer)
+        var lines: [(frame: CGRect, glyphs: NSRange)] = []
+        manager.enumerateLineFragments(forGlyphRange: NSRange(location: 0, length: manager.numberOfGlyphs)) {
+            frame, _, _, glyphs, _ in lines.append((frame, glyphs))
+        }
+        let third = try XCTUnwrap(lines.dropFirst(2).first)
+        let height = third.frame.maxY - style.lineSpacing / 2
+        let firstPage = try XCTUnwrap(ReaderTextPage.layout(in: view, height: height,
+                                                           fitsTrailingLineSpacing: true).first)
+        let thirdCharacters = manager.characterRange(forGlyphRange: third.glyphs, actualGlyphRange: nil)
+        XCTAssertEqual(NSMaxRange(firstPage.characterRange), NSMaxRange(thirdCharacters))
+        XCTAssertLessThanOrEqual(firstPage.height, height)
+    }
+
     func testTurningPagesKeepsMarginsAndReadingRangesInSync() async throws {
         let text = String(repeating: "完整的文字行不能被页脚遮挡，翻页后也不能只剩半行。English words 与表情🙂。\n", count: 35)
         var ranges: [NSRange] = []
@@ -226,7 +249,7 @@ final class ReaderPagingGeometryTests: XCTestCase {
         let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
         defer { coordinator.invalidate() }
 
-        let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
+        let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32, fitsTrailingLineSpacing: true)
         XCTAssertGreaterThan(pages.count, 5)
         XCTAssertEqual(totalPages, pages.count)
         XCTAssertEqual(currentPage, 1)
@@ -297,7 +320,7 @@ final class ReaderPagingGeometryTests: XCTestCase {
         let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
         defer { coordinator.invalidate() }
 
-        let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
+        let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32, fitsTrailingLineSpacing: true)
         XCTAssertGreaterThan(pages.count, 2)
         XCTAssertEqual(totalPages, pages.count)
         let lastLeading = pages.count - 1 - (pages.count - 1) % 2
@@ -357,7 +380,7 @@ final class ReaderPagingGeometryTests: XCTestCase {
         let view = try XCTUnwrap(findTextView(host.view))
         let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
         defer { coordinator.invalidate() }
-        let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
+        let pages = ReaderTextPage.layout(in: view, height: view.bounds.height - 32, fitsTrailingLineSpacing: true)
         XCTAssertGreaterThan(pages.count, 4)
         XCTAssertEqual(currentPage, 1)
 
@@ -370,7 +393,7 @@ final class ReaderPagingGeometryTests: XCTestCase {
         XCTAssertEqual(currentPage, 1)
 
         try await resize(to: CGSize(width: 300, height: 700))
-        let repaged = ReaderTextPage.layout(in: view, height: view.bounds.height - 32)
+        let repaged = ReaderTextPage.layout(in: view, height: view.bounds.height - 32, fitsTrailingLineSpacing: true)
         let rendered = target + coordinator.renderedPrefixLength
         let resolved = try XCTUnwrap(repaged.firstIndex { NSLocationInRange(rendered, $0.characterRange) })
         let leading = resolved - resolved % 2

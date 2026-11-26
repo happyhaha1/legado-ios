@@ -467,13 +467,22 @@ struct ReaderView: View {
                         if let layout {
                             ZStack {
                                 readerContent(duoLayout: layout)
-                                readerMenuDismissOverlay
+                                readerMenuDismissOverlay(dimsPage: false)
                             }
                         } else {
                             readerCanvas
                         }
-                    } controls: {
-                        readerProgressPanel
+                    } controls: { usesFloatingProgress in
+                        if usesFloatingProgress {
+                            ReaderChapterSlider(directory: model.directory, currentNumber: model.currentChapterNumber,
+                                                progress: chapterProgress, onSelect: { index in
+                                if index != model.currentIndex { navigate(to: index) }
+                            }, floatingTitle: model.title,
+                                                onPrevious: model.canGoPrevious ? { moveChapter(-1) } : nil,
+                                                onNext: model.canGoNext ? { moveChapter(1) } : nil)
+                        } else {
+                            readerProgressPanel
+                        }
                     }
                 }
             }
@@ -523,7 +532,7 @@ struct ReaderView: View {
     private var readerCanvas: some View {
         ZStack {
             readerContent()
-            readerMenuDismissOverlay
+            readerMenuDismissOverlay()
         }
     }
 
@@ -621,7 +630,7 @@ struct ReaderView: View {
         .frame(width: layout.reading.width, height: bandHeight)
         .overlay(alignment: .bottom) {
             if showsHeading && showHeaderLine {
-                Divider().overlay(foregroundColor.opacity(0.35))
+                Divider().overlay(foregroundColor.opacity(0.35), ignoresSafeAreaEdges: [])
             }
         }
         .allowsHitTesting(false)
@@ -693,6 +702,9 @@ struct ReaderView: View {
         let sides = layout.footerSideInset
         return VStack(spacing: 0) {
             readerFooter(spreadGap: layout.spreadGap)
+                .opacity(showsReaderMenu ? 0 : 1)
+                .accessibilityHidden(showsReaderMenu)
+                .allowsHitTesting(!showsReaderMenu)
         }
         .padding(.leading, layoutDirection == .leftToRight ? sides.left : sides.right)
         .padding(.trailing, layoutDirection == .leftToRight ? sides.right : sides.left)
@@ -730,13 +742,13 @@ struct ReaderView: View {
     }
 
     private func spreadFolio(_ page: Int, visible: Bool) -> some View {
-        Text(visible ? "\(page)/\(totalPages)" : "")
+        Text(visible && !showsReaderMenu ? "\(page)/\(totalPages)" : " ")
             .font(.system(size: 12).monospacedDigit())
             .foregroundStyle(foregroundColor.opacity(0.75))
             .frame(maxWidth: .infinity)
             .padding(.top, footerPaddingTop)
             .padding(.bottom, footerPaddingBottom)
-            .accessibilityHidden(!visible)
+            .accessibilityHidden(!visible || showsReaderMenu)
     }
 
     private var chapterEndCommentsButton: some View {
@@ -916,10 +928,10 @@ struct ReaderView: View {
         return configuration
     }
 
-    @ViewBuilder private var readerMenuDismissOverlay: some View {
+    @ViewBuilder private func readerMenuDismissOverlay(dimsPage: Bool = true) -> some View {
         if showsReaderMenu {
             Color.black
-                .opacity(resolvedStyle.id == "night" ? 0.08 : 0.03)
+                .opacity(dimsPage ? (resolvedStyle.id == "night" ? 0.08 : 0.03) : 0)
                 .contentShape(ReaderMenuDismissShape())
                 .onTapGesture { showsReaderMenu = false }
                 .accessibilityHidden(true)
@@ -1023,7 +1035,7 @@ struct ReaderView: View {
         .padding(.leading, horizontalPadding ? (isHeader ? headerPaddingLeft : footerPaddingLeft) : 0)
         .padding(.trailing, horizontalPadding ? (isHeader ? headerPaddingRight : footerPaddingRight) : 0)
         .overlay(alignment: .bottom) {
-            if showDivider { Divider().overlay(foregroundColor.opacity(0.35)) }
+            if showDivider { Divider().overlay(foregroundColor.opacity(0.35), ignoresSafeAreaEdges: []) }
         }
     }
 

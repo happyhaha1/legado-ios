@@ -8,9 +8,11 @@ struct ReaderTextPage {
 
     /// TextKit line fragments include line/paragraph spacing and mixed fonts.
     /// A page break must fall between these fragments, never through a glyph.
-    @MainActor static func layout(in view: UITextView, height: CGFloat) -> [ReaderTextPage] {
+    @MainActor static func layout(in view: UITextView, height: CGFloat,
+                                  fitsTrailingLineSpacing: Bool = false) -> [ReaderTextPage] {
         let manager = view.layoutManager
         manager.ensureLayout(for: view.textContainer)
+        let text = view.textStorage.string as NSString
         var pages: [ReaderTextPage] = []
         var startY: CGFloat = 0
         var endY: CGFloat = 0
@@ -24,12 +26,27 @@ struct ReaderTextPage {
         }
         manager.enumerateLineFragments(forGlyphRange: NSRange(location: 0, length: manager.numberOfGlyphs)) {
             rect, _, _, glyphs, _ in
-            if endGlyph > startGlyph, rect.maxY - startY > height + 0.01 {
+            var bottom = rect.maxY
+            let pageBottom = startY + height
+            if fitsTrailingLineSpacing, endGlyph > startGlyph, bottom > pageBottom + 0.01 {
+                let characters = manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+                let end = NSMaxRange(characters)
+                // A wrapped line's fragment includes the gap to the next line.
+                // Use that space at a page break while keeping the whole line visible.
+                if characters.length > 0, end < text.length,
+                   let last = Unicode.Scalar(text.character(at: end - 1)), !CharacterSet.newlines.contains(last),
+                   let style = view.textStorage.attribute(.paragraphStyle, at: characters.location,
+                                                          effectiveRange: nil) as? NSParagraphStyle,
+                   bottom - style.lineSpacing <= pageBottom {
+                    bottom = pageBottom
+                }
+            }
+            if endGlyph > startGlyph, bottom > pageBottom + 0.01 {
                 appendPage()
                 startY = rect.minY
                 startGlyph = glyphs.location
             }
-            endY = rect.maxY
+            endY = bottom
             endGlyph = NSMaxRange(glyphs)
         }
         appendPage()
@@ -757,7 +774,8 @@ struct ReaderTextView: UIViewRepresentable {
         private func pages(in view: UITextView) -> [ReaderTextPage] {
             let key = "\(styleKey)|\(view.bounds.size)|\(view.textContainerInset)|\(view.textContainer.size.width)"
             if paginationKey != key || cachedPages.isEmpty {
-                cachedPages = ReaderTextPage.layout(in: view, height: readingViewportHeight(for: view))
+                cachedPages = ReaderTextPage.layout(in: view, height: readingViewportHeight(for: view),
+                                                  fitsTrailingLineSpacing: isSpreadPaged)
                 paginationKey = key
             }
             // The last page also starts at a complete line, even when it

@@ -306,10 +306,13 @@ struct EPUBReaderView: View {
 
     @ViewBuilder private var readerChrome: some View {
         if #available(iOS 27.1, *), !ReadingCompatibility.usesLegacyUI {
-            readerCanvas
-                .readerWindowLayout(showsControls: model.showsControls && model.navigator != nil) {
-                    bottomBar(includesToolbarActions: false)
-                }
+            DuoNovelReaderWindow(mode: .single, allowsSpread: false, minimumPageWidth: 0,
+                                 showsControls: model.showsControls && model.navigator != nil,
+                                 onDuoChanged: { _ in }) { _ in
+                readerCanvas.clipped()
+            } controls: { usesFloatingProgress in
+                if usesFloatingProgress { floatingProgressPanel } else { bottomBar(includesToolbarActions: false) }
+            }
                 .navigationTitle(model.book.name)
                 .navigationBarTitleDisplayMode(.inline)
                 .navigationBarBackButtonHidden(true)
@@ -408,16 +411,43 @@ struct EPUBReaderView: View {
         }
     }
 
+    private var floatingProgressPanel: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                if isScrubbing {
+                    Text("跳转到")
+                } else {
+                    Text(model.currentChapter?.title ?? model.book.name)
+                }
+                Spacer(minLength: 8)
+                Text(sliderProgress, format: .percent.precision(.fractionLength(0)))
+                    .foregroundStyle(.secondary)
+            }
+            .font(.caption.monospacedDigit())
+            .lineLimit(1)
+            ReaderProgressRow(previousLabel: "上一页", nextLabel: "下一页",
+                              onPrevious: { Task { _ = await model.navigator?.goBackward() } },
+                              onNext: { Task { _ = await model.navigator?.goForward() } }) {
+                progressSlider.tint(.primary)
+            }
+        }
+    }
+
+    private var progressSlider: some View {
+        Slider(value: $sliderProgress, in: 0...1) { editing in
+            isScrubbing = editing
+            if !editing {
+                let target = sliderProgress
+                Task { await model.go(toProgress: target) }
+            }
+        }
+        .accessibilityLabel("阅读进度")
+    }
+
     private func bottomBar(includesToolbarActions: Bool) -> some View {
         VStack(spacing: 10) {
             HStack {
-                Slider(value: $sliderProgress, in: 0...1) { editing in
-                    isScrubbing = editing
-                    if !editing {
-                        let target = sliderProgress
-                        Task { await model.go(toProgress: target) }
-                    }
-                }.accessibilityLabel("阅读进度")
+                progressSlider
                 Text("\(Int(sliderProgress * 100))%")
                     .font(.caption.monospacedDigit()).frame(width: 42)
             }

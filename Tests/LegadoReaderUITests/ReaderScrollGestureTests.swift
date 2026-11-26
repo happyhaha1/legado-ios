@@ -567,6 +567,11 @@ final class ReaderScrollGestureTests: XCTestCase {
         XCTAssertTrue(app.buttons["reader.back"].waitForExistence(timeout: 5))
         let slider = app.sliders["reader.chapterSlider"]
         XCTAssertTrue(slider.isHittable)
+        XCTAssertTrue(app.buttons["下一章"].isHittable)
+        if spread {
+            XCTAssertLessThan(slider.frame.width, initial.width * 0.6)
+            XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "3/[0-9]+")).firstMatch.exists)
+        }
         if initial.maxY < frame.height * 0.6 {
             XCTAssertGreaterThan(slider.frame.minY, frame.midY)
         }
@@ -577,9 +582,12 @@ final class ReaderScrollGestureTests: XCTestCase {
         let menuDismissed = NSPredicate(format: "exists == false")
         expectation(for: menuDismissed, evaluatedWith: app.buttons["reader.back"])
         waitForExpectations(timeout: 5)
+        XCTAssertFalse(slider.exists)
+        attachScreenshot(app)
         XCTAssertEqual(reader.frame, initial)
         XCTAssertEqual(rightHeading.exists, spread)
         if spread {
+            XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "3/[0-9]+")).firstMatch.exists)
             tapMenu(inSpread: true)
             func selectLayout(_ title: String) {
                 let appearance = app.buttons["外观"]
