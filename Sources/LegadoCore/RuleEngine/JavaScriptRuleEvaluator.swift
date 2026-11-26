@@ -481,6 +481,13 @@ public struct JavaScriptRuleEvaluator: Sendable {
         context.evaluateScript("""
             (function () {
               var nativeParse = JSON.parse;
+              var nativeStringify = JSON.stringify;
+              if (result !== null && typeof result === 'object') {
+                // Keep JSON fields accessible while supporting rules that parse String(result).
+                Object.defineProperty(result, Symbol.toPrimitive, {
+                  value: function () { return nativeStringify(this); }
+                });
+              }
               JSON.parse = function (value) {
                 if (typeof value !== 'string') return value;
                 var text = value;

@@ -25,6 +25,26 @@ private struct DelayedSearchTransport: HTTPTransport {
 }
 
 struct BookSearchServiceTests {
+    @Test func parsesJSONStringCoercionWithoutDiscardingFuzzySearchResults() async throws {
+        let url = try #require(URL(string: "https://search-json.example/search"))
+        let transport = SearchMockTransport(response: .init(
+            data: Data(#"{"data":{"ret_data":[{"title":"都重生了肯定要吃软饭啊","author":"草莓软糖猪","url":"/book/1"},{"title":"另一部小说","author":"其他作者","url":"/book/2"}]}}"#.utf8),
+            statusCode: 200, headers: [:], finalURL: url
+        ))
+        var source = BookSource(bookSourceUrl: "https://search-json.example", bookSourceName: "JSON 搜索")
+        source.searchUrl = "/search?q={{key}}"
+        source.ruleSearch = .init(
+            bookList: "@js:var items=[]; try { items=JSON.parse(String(result)).data.ret_data; } catch(e) {} items.map(function(item){return JSON.stringify(item);});",
+            name: "$.title", author: "$.author", bookUrl: "$.url"
+        )
+        let outcome = await BookSearchService(transport: transport).search(
+            keyword: "都重生了，我肯定吃软饭啊", page: 1, source: source
+        )
+        #expect(outcome.diagnostics.isEmpty)
+        #expect(outcome.books.map(\.name) == ["都重生了肯定要吃软饭啊", "另一部小说"])
+        #expect(outcome.books.map(\.bookURL) == ["https://search-json.example/book/1", "https://search-json.example/book/2"])
+    }
+
     @Test func matchingBucketsRankBySourceCountAndKeepTiesStable() {
         func book(_ id: String, name: String, author: String, kind: String? = nil, origins: Int) -> SearchBook {
             var book = SearchBook(bookURL: id, origin: id, originName: id, type: 0, name: name, author: author)

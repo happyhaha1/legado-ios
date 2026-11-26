@@ -94,6 +94,18 @@ private final class JavaScriptDirectRequestMock: JavaScriptRedirectNetworkLoadin
 }
 
 struct JavaScriptRuleEvaluatorTests {
+    @Test(arguments: [
+        JSONValue.object(["title": .string("正文"), "toString": .string("原始字段")]),
+        JSONValue.array([.object(["title": .string("正文")]), .null, .number(7)])
+    ])
+    func structuredResultSupportsJSONStringCoercionWithoutLosingFields(input: JSONValue) throws {
+        let result = try JavaScriptRuleEvaluator().evaluate(
+            script: "[JSON.parse(String(result)), result]",
+            result: input, executionContext: .init()
+        )
+        #expect(result.value == .array([input, input]))
+    }
+
     @Test func nestedAJAXIgnoresWebScriptUntilWebViewIsEnabled() throws {
         let evaluator = JavaScriptRuleEvaluator(networkLoader: InactiveWebScriptNetworkMock())
         let result = try evaluator.evaluate(script: "java.ajax(result)", result: .string(
