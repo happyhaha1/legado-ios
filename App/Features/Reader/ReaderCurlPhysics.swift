@@ -161,3 +161,54 @@ struct ReaderCurlSpring: Equatable, Sendable {
     /// Within half a point of the edge's travel, so the uncovering is invisible.
     var isSettled: Bool { abs(value - target) < 0.0005 && abs(velocity) < 0.01 }
 }
+
+// MARK: - The finger
+
+/// What a drag does to the leaf, as arithmetic: how far it has carried the free edge, how fast it
+/// is going, and whether letting go lands the page. Pure, so the gesture can be tested without a
+/// surface, a renderer or a finger.
+///
+/// The finger carries the free edge across two leaf widths, so a drag of one width has the leaf
+/// half turned; that is why `amount` is already normalized and no depth is kept anywhere.
+enum ReaderCurlGesture {
+    /// The amount the leaf has turned — 0 resting on its page, 1 landed on the other side — after
+    /// the finger has travelled `fingerTravel` points, for a leaf that starts on the right.
+    static func amount(fingerTravel: CGFloat, width: CGFloat, flip: CGFloat) -> CGFloat {
+        amount(fingerTravel: fingerTravel, width: width, flip: flip, reversed: false)
+    }
+
+    /// The same for a leaf that starts turned, the previous page on a single display, which runs
+    /// from 1 back to 0 as the finger travels on.
+    static func amount(fingerTravel: CGFloat, width: CGFloat, flip: CGFloat,
+                       reversed: Bool) -> CGFloat {
+        guard width > 0, width.isFinite, fingerTravel.isFinite, flip.isFinite else { return 0 }
+        let rest = reversed ? -width : width
+        let edge = rest + flip * fingerTravel
+        return min(max((width - edge) / (2 * width), 0), 1)
+    }
+
+    /// How fast the amount is changing, per second, from the finger's horizontal speed.
+    static func rate(velocityX: CGFloat, width: CGFloat, flip: CGFloat) -> CGFloat {
+        guard width > 0, width.isFinite, velocityX.isFinite, flip.isFinite else { return 0 }
+        return -flip * velocityX / (2 * width)
+    }
+
+    /// Whether letting go at `amount`, moving at `rate`, puts the leaf on the other page: the rate
+    /// is projected a fifth of a second ahead and compared with the middle of the turn, given a
+    /// little either way so that a short flick still commits.
+    static func lands(amount: CGFloat, rate: CGFloat, reversed: Bool) -> Bool {
+        guard amount.isFinite, rate.isFinite else { return false }
+        let projected = amount + rate * 0.22
+        return reversed ? projected <= 0.72 : projected >= 0.28
+    }
+
+    /// Whether a drag is the reader turning the page at all: it must have moved, and sideways more
+    /// than up, so scrolling the text never starts a turn.
+    static func accepts(translation: CGSize) -> Bool {
+        let dx = translation.width
+        let dy = translation.height
+        guard dx.isFinite, dy.isFinite else { return false }
+        guard dx != 0 || dy != 0 else { return false }
+        return abs(dx) * 2 >= abs(dy)
+    }
+}

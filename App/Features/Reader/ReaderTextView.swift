@@ -572,6 +572,14 @@ struct ReaderTextView: UIViewRepresentable {
         private var chapterCurlSnapshot: UIImage?
         private var curlGrabY: CGFloat = 0.65
         private weak var curlStagingCover: UIImageView?
+        private weak var curlPan: UIPanGestureRecognizer?
+        private var curlTurn: ReaderCurlTurn?
+        private var curlOriginOffset: CGFloat = 0
+        private var curlDestinationOffset: CGFloat = 0
+        private var curlFlip: CGFloat = 1
+        private var curlReversed = false
+        private var curlWidth: CGFloat = 1
+        private var curlAmount: CGFloat = 0
         private var lastReportedPage: Int?
         private var autoPageProgress: CGFloat = 0
         private var eInkElapsed: CFTimeInterval = 0
@@ -616,6 +624,14 @@ struct ReaderTextView: UIViewRepresentable {
             view.addGestureRecognizer(previous)
             nextSwipe = next
             previousSwipe = previous
+            // Curl mode is carried by the finger: the pan moves the leaf with
+            // the touch and the swipes stay out of the way so one gesture can
+            // never turn two pages.
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
+            pan.maximumNumberOfTouches = 1
+            pan.delegate = self
+            view.addGestureRecognizer(pan)
+            curlPan = pan
         }
 
         func gestureRecognizer(
@@ -634,8 +650,10 @@ struct ReaderTextView: UIViewRepresentable {
             // The scroll reader owns the vertical pan gesture. Horizontal
             // swipe recognizers must be disabled there or UIKit can cancel the
             // pan before the user reaches the end of a long chapter.
-            nextSwipe?.isEnabled = !isScrollMode
-            previousSwipe?.isEnabled = !isScrollMode
+            let isCurl = !isScrollMode && parent.pageAnimation == 2 && !parent.isEInkMode
+            curlPan?.isEnabled = isCurl && !UIAccessibility.isReduceMotionEnabled
+            nextSwipe?.isEnabled = !isScrollMode && !isCurl
+            previousSwipe?.isEnabled = !isScrollMode && !isCurl
             view.panGestureRecognizer.isEnabled = isScrollMode
             view.alwaysBounceVertical = isScrollMode
             view.isPagingEnabled = false
@@ -700,6 +718,9 @@ struct ReaderTextView: UIViewRepresentable {
             chapterCurlSnapshot = nil
             curlStagingCover?.removeFromSuperview()
             resetAutoPage()
+            curlTurn?.cancelImmediately()
+            curlTurn = nil
+            isTurningPage = false
             displayLink?.invalidate()
             displayLink = nil
         }
@@ -1349,6 +1370,120 @@ struct ReaderTextView: UIViewRepresentable {
 
         @objc private func swiped(_ gesture: UISwipeGestureRecognizer) {
             turnPage(gesture.direction == .left ? 1 : -1)
+        }
+
+        @objc private func panned(_ gesture: UIPanGestureRecognizer) {
+            guard let view = textView,
+                  parent.pageAnimation == 2, !parent.isEInkMode,
+                  !UIAccessibility.isReduceMotionEnabled,
+                  !isApplyingContent else { return }
+            let translation = gesture.translation(in: view)
+            switch gesture.state {
+            case .began, .changed:
+                if curlTurn != nil {
+                    trackCurl(translation: translation, finger: gesture.location(in: view), in: view)
+                    return
+                }
+                let drag = CGSize(width: translation.x, height: translation.y)
+                guard !isTurningPage, ReaderCurlGesture.accepts(translation: drag) else { return }
+                if beginCurl(in: view, forward: translation.x < 0, finger: gesture.location(in: view)) {
+                    trackCurl(translation: translation, finger: gesture.location(in: view), in: view)
+                }
+            case .ended, .cancelled, .failed:
+                endCurl(velocityX: gesture.velocity(in: view).x,
+                        cancelled: gesture.state != .ended, in: view)
+            default:
+                break
+            }
+        }
+
+        /// Starts a finger-driven leaf. Returns false at a chapter boundary,
+        /// where the tap path still owns the turn: the next chapter's text is
+        /// not paginated yet, so there is no destination page to show under
+        /// the leaf.
+        private func beginCurl(in view: UITextView, forward: Bool, finger: CGPoint) -> Bool {
+            guard let surface = parent.pageTurnSurface?.view ?? textView else { return false }
+            let pages = pages(in: view)
+            guard pages.count > 1 else { return false }
+            let current = pageIndex(in: view, pages: pages)
+            let lead = isSpreadPaged ? current - current % 2 : current
+            let target = lead + (forward ? (isSpreadPaged ? 2 : 1) : (isSpreadPaged ? -2 : -1))
+            guard pages.indices.contains(target) else { return false }
+            if isAutoReading { resetAutoReadForPageChange() }
+            let originOffset = pages[lead].offset
+            let destinationOffset = pages[target].offset
+            let origin = pageSnapshot(surface)
+            // Photograph the destination, then return: the leaf is opaque, so
+            // nothing may move underneath while the finger drags it.
+            isApplyingContent = true
+            view.setContentOffset(CGPoint(x: 0, y: destinationOffset), animated: false)
+            view.layoutIfNeeded()
+            publishPageMetrics(in: view)
+            updateSpreadTrailingPage(in: view)
+            let destination = pageSnapshot(surface)
+            view.setContentOffset(CGPoint(x: 0, y: originOffset), animated: false)
+            view.layoutIfNeeded()
+            updateSpreadTrailingPage(in: view)
+            isApplyingContent = false
+            let width = isSpreadPaged
+                ? max((view.bounds.width - max(parent.spreadGap ?? 0, 0)) / 2, 1)
+                : max(view.bounds.width, 1)
+            guard let turn = ReaderCurlTurn.begin(in: surface, from: origin, to: destination,
+                                                  spreadGap: parent.spreadGap, forward: forward,
+                                                  paper: parent.pagePaperColor ?? parent.backgroundColor,
+                                                  depth: width * 2) else {
+                // No Metal or reduced motion: the ordinary turn still animates.
+                turnPage(forward ? 1 : -1)
+                return true
+            }
+            curlTurn = turn
+            curlOriginOffset = originOffset
+            curlDestinationOffset = destinationOffset
+            // A reverse spread lifts the left leaf, whose free edge is on the
+            // left, so its geometry flips; a single page instead starts turned.
+            let reverses = !forward
+            curlFlip = reverses && isSpreadPaged ? -1 : 1
+            curlReversed = reverses && !isSpreadPaged
+            curlWidth = width
+            curlAmount = 0
+            isTurningPage = true
+            return true
+        }
+
+        private func trackCurl(translation: CGPoint, finger: CGPoint, in view: UITextView) {
+            guard let turn = curlTurn else { return }
+            let amount = ReaderCurlGesture.amount(fingerTravel: translation.x, width: curlWidth,
+                                                  flip: curlFlip, reversed: curlReversed)
+            curlAmount = amount
+            let grab = min(max(finger.y / max(view.bounds.height, 1), 0.05), 0.95)
+            turn.track(amount: amount, grabY: grab)
+        }
+
+        private func endCurl(velocityX: CGFloat, cancelled: Bool, in view: UITextView) {
+            guard let turn = curlTurn else { return }
+            let rate = ReaderCurlGesture.rate(velocityX: velocityX, width: curlWidth, flip: curlFlip)
+            let landed = !cancelled && ReaderCurlGesture.lands(amount: curlAmount, rate: rate,
+                                                               reversed: curlReversed)
+            let generation = layoutGeneration
+            turn.settle(landed: landed, velocity: rate) { [weak self, weak view] in
+                guard let self, let view else { return }
+                guard self.layoutGeneration == generation else {
+                    self.curlTurn = nil
+                    self.isTurningPage = false
+                    return
+                }
+                self.isApplyingContent = true
+                view.setContentOffset(CGPoint(x: 0, y: landed ? self.curlDestinationOffset : self.curlOriginOffset),
+                                      animated: false)
+                view.layoutIfNeeded()
+                self.updateSpreadTrailingPage(in: view)
+                self.isApplyingContent = false
+                self.reportPage(in: view)
+                self.reportPageRanges(in: view)
+                self.publishPageMetrics(in: view)
+                self.curlTurn = nil
+                self.isTurningPage = false
+            }
         }
 
         func turnPage(_ direction: Int) {

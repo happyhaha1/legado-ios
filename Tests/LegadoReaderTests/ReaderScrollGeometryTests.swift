@@ -1255,3 +1255,44 @@ final class ReaderCurlGeometryTests: XCTestCase {
         XCTAssertEqual(spring.velocity, before.velocity)
     }
 }
+
+/// The finger-to-leaf mapping follows Sheafs' driver: the leaf edge tracks
+/// the finger one-to-one, and release projects the current speed 0.22 s ahead
+/// to decide between landing and falling back.
+final class ReaderCurlGestureTests: XCTestCase {
+    func testForwardDragTracksTheFingerAcrossThePage() {
+        XCTAssertEqual(ReaderCurlGesture.amount(fingerTravel: 0, width: 400, flip: 1), 0, accuracy: 0.001)
+        XCTAssertEqual(ReaderCurlGesture.amount(fingerTravel: -200, width: 400, flip: 1), 0.25, accuracy: 0.001)
+        XCTAssertEqual(ReaderCurlGesture.amount(fingerTravel: -800, width: 400, flip: 1), 1, accuracy: 0.001)
+        // Dragging backwards rewinds the same leaf.
+        XCTAssertEqual(ReaderCurlGesture.amount(fingerTravel: -100, width: 400, flip: 1), 0.125, accuracy: 0.001)
+    }
+
+    func testReverseSinglePageStartsTurnedAndRewinds() {
+        XCTAssertEqual(ReaderCurlGesture.amount(fingerTravel: 0, width: 400, flip: 1, reversed: true), 1, accuracy: 0.001)
+        XCTAssertEqual(ReaderCurlGesture.amount(fingerTravel: 400, width: 400, flip: 1, reversed: true), 0.5, accuracy: 0.001)
+        XCTAssertEqual(ReaderCurlGesture.amount(fingerTravel: 2000, width: 400, flip: 1, reversed: true), 0, accuracy: 0.001)
+    }
+
+    func testReverseSpreadFlipsTheLeafInsteadOfStartingTurned() {
+        // The left leaf's free edge is on the left: dragging right turns it.
+        XCTAssertEqual(ReaderCurlGesture.amount(fingerTravel: 0, width: 400, flip: -1), 0, accuracy: 0.001)
+        XCTAssertEqual(ReaderCurlGesture.amount(fingerTravel: 200, width: 400, flip: -1), 0.25, accuracy: 0.001)
+    }
+
+    func testReleaseProjectsSpeedAndDecidesTheTarget() {
+        let rate = ReaderCurlGesture.rate(velocityX: -800, width: 400, flip: 1)
+        XCTAssertEqual(rate, 1, accuracy: 0.001)
+        XCTAssertTrue(ReaderCurlGesture.lands(amount: 0.2, rate: 0.5, reversed: false))
+        XCTAssertFalse(ReaderCurlGesture.lands(amount: 0.2, rate: 0, reversed: false))
+        XCTAssertTrue(ReaderCurlGesture.lands(amount: 0.8, rate: -0.5, reversed: true))
+        // A reversed leaf starts at 1, so 0.72 is the same 28% of travel.
+        XCTAssertFalse(ReaderCurlGesture.lands(amount: 0.8, rate: 0, reversed: true))
+    }
+
+    func testOnlyHorizontalDragsStartATurn() {
+        XCTAssertFalse(ReaderCurlGesture.accepts(translation: .zero))
+        XCTAssertTrue(ReaderCurlGesture.accepts(translation: CGSize(width: -30, height: -8)))
+        XCTAssertFalse(ReaderCurlGesture.accepts(translation: CGSize(width: -8, height: -30)))
+    }
+}

@@ -57,19 +57,15 @@ final class ReaderCurlAnimation {
         for case let overlay as ReaderCurlMetalView in surface.subviews {
             overlay.stopImmediately()
         }
-        let layout = ReaderCurlLayout(bounds: bounds, spreadGap: spreadGap, forward: forward)
-        let grab = min(max(grabY, 0), 1)
-        guard let renderer = ReaderCurlGPU.shared(),
-              let scene = ReaderCurlScene.make(layout: layout, from: from, to: to, forward: forward,
-                                               paper: paper, grab: grab,
-                                               scale: surface.traitCollection.displayScale,
-                                               renderer: renderer) else {
+        guard let turn = ReaderCurlTurn.begin(in: surface, from: from, to: to, spreadGap: spreadGap,
+                                              forward: forward, paper: paper,
+                                              depth: 2 * bounds.width) else {
             ReaderCurlFallback.crossfade(in: surface, from: from, paper: paper, completion: completion)
             return
         }
-        let turn = ReaderCurlTurn(surface: surface, renderer: renderer, scene: scene, from: from,
-                                  paper: paper, grab: grab, completion: completion)
-        turn.start()
+        // The tap turn is the same leaf, held where the caller asked, carried over on the spring.
+        turn.held(at: grabY)
+        turn.settle(landed: true, velocity: 2, completion: completion)
     }
 }
 
@@ -235,8 +231,8 @@ private struct ReaderCurlScene {
                      Float(rect.height / bounds.height))
     }
 
-    func uniforms(shape: ReaderCurlShape, tilt: CGFloat, viewSize: CGSize, scale: CGFloat,
-                  flatMode: Float) -> ReaderCurlUniforms {
+    func uniforms(shape: ReaderCurlShape, tilt: CGFloat, grabY: CGFloat, viewSize: CGSize,
+                  scale: CGFloat, flatMode: Float) -> ReaderCurlUniforms {
         var uniforms = ReaderCurlUniforms()
         uniforms.viewWidth = Float(viewSize.width)
         uniforms.viewHeight = Float(viewSize.height)
@@ -250,7 +246,7 @@ private struct ReaderCurlScene {
         uniforms.flat = Float(shape.flat)
         uniforms.radius = Float(shape.radius)
         uniforms.tilt = Float(tilt)
-        uniforms.grabY = Float(grab * layout.leafHeight)
+        uniforms.grabY = Float(grabY * layout.leafHeight)
         uniforms.backMode = backMode
         uniforms.frontX = frontRect.x
         uniforms.frontY = frontRect.y
@@ -300,6 +296,9 @@ private final class ReaderCurlMetalView: MTKView {
     /// The leaf's shape and axis tilt for the frame about to be drawn.
     var shape: ReaderCurlShape
     var tilt: CGFloat = 0
+
+    /// The row of the leaf the turn is held by, in leaf points: the curl's axis passes through it.
+    var grabY: CGFloat
     /// 0 draws the bend, 1 the old page as it was, 2 the new page as it will be.
     var flatMode: Float = 1
     /// Called when the view is laid out at a size it was not made for, or leaves its surface: the
@@ -312,6 +311,7 @@ private final class ReaderCurlMetalView: MTKView {
         self.renderer = renderer
         self.scene = scene
         self.shape = ReaderCurlShape.solve(amount: 0, width: scene.layout.leafWidth)
+        self.grabY = scene.grab
         self.madeForSize = frame.size
         super.init(frame: frame, device: renderer.device)
         colorPixelFormat = .bgra8Unorm
@@ -358,7 +358,7 @@ private final class ReaderCurlMetalView: MTKView {
         pass.colorAttachments[0].clearColor = MTLClearColor(red: Double(paper.x), green: Double(paper.y),
                                                            blue: Double(paper.z), alpha: 1)
         guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
-        var uniforms = scene.uniforms(shape: shape, tilt: tilt, viewSize: bounds.size,
+        var uniforms = scene.uniforms(shape: shape, tilt: tilt, grabY: grabY, viewSize: bounds.size,
                                       scale: contentScaleFactor, flatMode: flatMode)
         encoder.setRenderPipelineState(renderer.pipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ReaderCurlUniforms>.stride, index: 0)
@@ -598,48 +598,139 @@ private enum ReaderCurlGPU {
 
 // MARK: - One turn
 
-/// Runs one turn: the overlay, the spring, the display link and the completion, which happens
-/// exactly once however the turn ends.
+/// A turn the reader drives by hand, and the one a tap runs on: the overlay goes up at once with
+/// the old page, `track` holds the leaf where the finger has carried it, and `settle` either lands
+/// it on the new page or lets it fall back, on the spring, calling back exactly once.
 @MainActor
-private final class ReaderCurlTurn: NSObject {
+final class ReaderCurlTurn {
     private let surface: UIView
     private let renderer: ReaderCurlRenderer
     private let scene: ReaderCurlScene
     private let layout: ReaderCurlLayout
-    private let grab: CGFloat
     private let from: UIImage
     private let paper: UIColor
-    private let completion: () -> Void
 
     private var overlay: ReaderCurlMetalView?
-    /// The old page held under the overlay until the first frame it draws is on screen: the
-    /// caller drops its own cover as soon as `animate` returns, and nothing may show through
-    /// while the drawable initializes.
+    /// The old page held under the overlay until the first frame it draws is on screen: the caller
+    /// drops its own cover as soon as `begin` returns, and nothing may show through while the
+    /// drawable initializes.
     private var cover: UIImageView?
     private var link: CADisplayLink?
-    private var spring = ReaderCurlSpring(value: 0, velocity: 2, target: 1)
+    private var spring = ReaderCurlSpring(value: 0, velocity: 0, target: 1)
     private var lastTick: CFTimeInterval = 0
     private var elapsed: CFTimeInterval = 0
+    /// The finger's row on the leaf, and how far it has turned the leaf: 0 still on its page,
+    /// 1 landed on the other side.
+    private var grab: CGFloat = 0.65
+    private var amount: CGFloat = 0
+    private var pendingCompletion: (() -> Void)?
     private var finished = false
 
-    init(surface: UIView, renderer: ReaderCurlRenderer, scene: ReaderCurlScene, from: UIImage,
-         paper: UIColor, grab: CGFloat, completion: @escaping () -> Void) {
+    private init(surface: UIView, renderer: ReaderCurlRenderer, scene: ReaderCurlScene,
+                 from: UIImage, paper: UIColor) {
         self.surface = surface
         self.renderer = renderer
         self.scene = scene
         self.layout = scene.layout
         self.from = from
         self.paper = paper
-        self.grab = grab
-        self.completion = completion
-        super.init()
     }
 
-    func start() {
+    /// Starts a hand-driven turn over `surface`, or nil when it cannot be drawn at all (no Metal,
+    /// no shader, Reduce Motion, a hidden or empty surface): the caller then switches the page
+    /// outright. The overlay is up, and its first frame — the old page, exactly — is drawn before
+    /// this returns, so whatever the caller showed behind it can go the moment it returns.
+    ///
+    /// `depth` is the distance the finger carries the free edge, `2 * leafWidth`; it has to be
+    /// positive. The geometry itself comes from the surface, because the amount tracked is already
+    /// normalised: 0 with the leaf on its page, 1 with it landed.
+    static func begin(in surface: UIView, from: UIImage, to: UIImage, spreadGap: CGFloat?,
+                      forward: Bool, paper: UIColor, depth: CGFloat) -> ReaderCurlTurn? {
+        let bounds = CGRect(origin: .zero, size: surface.bounds.size)
+        guard depth > 0, depth.isFinite, bounds.width >= 2, bounds.height >= 2, !surface.isHidden,
+              !UIAccessibility.isReduceMotionEnabled, let renderer = ReaderCurlGPU.shared() else {
+            return nil
+        }
+        // A turn already on this surface ends on the page it settled on before another starts.
+        for case let older as ReaderCurlMetalView in surface.subviews {
+            older.stopImmediately()
+        }
+        let layout = ReaderCurlLayout(bounds: bounds, spreadGap: spreadGap, forward: forward)
+        guard let scene = ReaderCurlScene.make(layout: layout, from: from, to: to, forward: forward,
+                                               paper: paper, grab: 0.65,
+                                               scale: surface.traitCollection.displayScale,
+                                               renderer: renderer) else { return nil }
+        let turn = ReaderCurlTurn(surface: surface, renderer: renderer, scene: scene, from: from,
+                                  paper: paper)
+        turn.show()
+        return turn
+    }
+
+    /// The row of the leaf the turn is held by, before a finger has moved it: the tap turn keeps
+    /// the row its caller asked for.
+    fileprivate func held(at grabY: CGFloat) {
         guard !finished else { return }
+        grab = min(max(grabY, 0), 1)
+        draw()
+    }
+
+    /// Holds the leaf at `amount` (0 on its page, 1 landed) with its axis through `grabY` (0 the
+    /// top of the leaf, 1 the bottom). Nothing moves on its own until `settle`.
+    func track(amount: CGFloat, grabY: CGFloat) {
+        // A leaf that is already falling, or has landed, is not the finger's any more.
+        guard !finished, link == nil, overlay != nil else { return }
+        self.amount = min(max(amount, 0), 1)
+        grab = min(max(grabY, 0), 1)
+        draw()
+    }
+
+    /// Lets the leaf go at `velocity` amounts per second: it lands on the new page, or falls back
+    /// onto the one it came from, and `completion` is called once, after the surface has been
+    /// handed back on the page the leaf settled on.
+    func settle(landed: Bool, velocity: CGFloat, completion: @escaping () -> Void) {
+        guard !finished, overlay != nil else {
+            completion()
+            return
+        }
+        if let pending = pendingCompletion {
+            // Asked to settle twice: both callers hear about the one landing.
+            pendingCompletion = {
+                pending()
+                completion()
+            }
+            return
+        }
+        pendingCompletion = completion
+        // The finger's own pace carries into the fall, damped so a flick cannot overshoot the page.
+        let pace = Double(min(max(velocity, -8), 8))
+        spring = ReaderCurlSpring(value: Double(amount), velocity: pace, target: landed ? 1 : 0)
+        lastTick = CACurrentMediaTime()
+        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    /// Takes the turn off the surface at once, on whatever page the caller has put there.
+    func cancelImmediately() {
+        guard !finished else { return }
+        let completion = pendingCompletion
+        pendingCompletion = nil
+        finished = true
+        link?.invalidate()
+        link = nil
+        overlay?.onStop = nil
+        cover?.removeFromSuperview()
+        cover = nil
+        overlay?.removeFromSuperview()
+        overlay = nil
+        completion?()
+    }
+
+    private func show() {
         let overlay = ReaderCurlMetalView(frame: layout.bounds, renderer: renderer, scene: scene)
         overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        overlay.onStop = { [weak self] in self?.finish() }
+        overlay.onStop = { [weak self] in self?.abandon() }
         self.overlay = overlay
 
         let cover = UIImageView(image: from)
@@ -653,17 +744,8 @@ private final class ReaderCurlTurn: NSObject {
         surface.addSubview(overlay)
         self.cover = cover
 
-        // Draw the old page now, inside `animate`, so the caller's cover can go the moment this
-        // returns: the first frame is the page as it was, not a cleared layer.
         overlay.layoutIfNeeded()
-        overlay.flatMode = 1
-        overlay.draw()
-
-        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
-        link.add(to: .main, forMode: .common)
-        self.link = link
-        lastTick = CACurrentMediaTime()
+        draw()
     }
 
     @objc private func tick(_ link: CADisplayLink) {
@@ -675,48 +757,55 @@ private final class ReaderCurlTurn: NSObject {
         let dt = min(max(raw, 1.0 / 240.0), 1.0 / 30.0)
         elapsed += dt
         spring.step(dt)
-        let amount = min(max(spring.value, 0), 1)
-        let shape = ReaderCurlShape.solve(amount: amount, width: layout.leafWidth)
-        var flatMode: Float = 0
-        if amount <= 0.0005 {
-            flatMode = 1
-        } else if amount >= 0.9995 {
-            flatMode = 2
+        let target = spring.target
+        let overshot = (target >= 1 && spring.value >= 1) || (target <= 0 && spring.value <= 0)
+        if spring.isSettled || overshot || elapsed > 1.4 {
+            finish(landed: target >= 1)
+            return
         }
-        if let overlay {
-            overlay.shape = shape
-            overlay.tilt = ReaderCurlShape.tilt(amount: amount, grab: grab, flat: shape.flat,
-                                                height: layout.leafHeight)
-            overlay.flatMode = flatMode
-            overlay.draw()
-            if overlay.hasPresentedFrame {
-                cover?.removeFromSuperview()
-                cover = nil
-            }
-        }
-        if spring.isSettled || elapsed > 1.4 { finish() }
+        amount = CGFloat(min(max(spring.value, 0), 1))
+        draw()
     }
 
-    /// Ends the turn, whatever ended it: it settles, the surface resized, the overlay left its
-    /// surface, or another turn started. The new page is shown outright first, so the overlay can
-    /// never be dismissed on a frame of the page it was replacing.
-    func finish() {
+    private func draw() {
+        guard let overlay else { return }
+        overlay.shape = ReaderCurlShape.solve(amount: amount, width: layout.leafWidth)
+        overlay.grabY = grab
+        overlay.tilt = ReaderCurlShape.tilt(amount: amount, grab: grab, flat: overlay.shape.flat,
+                                            height: layout.leafHeight)
+        overlay.flatMode = amount <= 0.0005 ? 1 : (amount >= 0.9995 ? 2 : 0)
+        overlay.draw()
+        if overlay.hasPresentedFrame {
+            cover?.removeFromSuperview()
+            cover = nil
+        }
+    }
+
+    /// Ends the turn on the page it settled on. The overlay's last frame is that page outright, so
+    /// it can never be lifted on a half-bent leaf, and the callback runs first, so the caller can
+    /// put the destination in place while the overlay still covers the surface.
+    private func finish(landed: Bool) {
         guard !finished else { return }
         finished = true
         link?.invalidate()
         link = nil
-        if let overlay {
-            overlay.onStop = nil
-            overlay.shape = ReaderCurlShape.solve(amount: 1, width: layout.leafWidth)
-            overlay.tilt = 0
-            overlay.flatMode = 2
-            overlay.draw()
-        }
+        amount = landed ? 1 : 0
+        draw()
+        let completion = pendingCompletion
+        pendingCompletion = nil
+        overlay?.onStop = nil
+        completion?()
         cover?.removeFromSuperview()
         cover = nil
-        completion()
         overlay?.removeFromSuperview()
         overlay = nil
+    }
+
+    /// The surface moved out from under the captured leaf, or the overlay left it: end the turn
+    /// where it was heading, or back on its own page while a finger still holds it.
+    private func abandon() {
+        guard !finished else { return }
+        finish(landed: link != nil && spring.target >= 1)
     }
 }
 
