@@ -3,6 +3,15 @@ import Testing
 @testable import LegadoCore
 
 struct RuleEditingCompatibilityTests {
+    @Test func automaticImportDetectsConfigurationTypesAndRejectsMixedDocuments() throws {
+        #expect(try RuleImportDocumentKind.detect(Data(#"[{"sourceUrl":"https://example.test","sourceName":"订阅"}]"#.utf8)) == .rssSource)
+        #expect(try RuleImportDocumentKind.detect(Data(#"{"bookSourceUrl":"https://books.test"}"#.utf8)) == .bookSource)
+        #expect(try RuleImportDocumentKind.detect(Data(#"{"pattern":"广告","replacement":""}"#.utf8)) == .replaceRule)
+        for json in ["[]", #"{"title":"文章"}"#, #"[{"sourceUrl":"https://example.test"},{"bookSourceUrl":"https://books.test"}]"#] {
+            #expect(throws: BookSourceImportError.self) { try RuleImportDocumentKind.detect(Data(json.utf8)) }
+        }
+    }
+
     @Test func unknownFieldsSurviveImportFieldEditingAndRepositoryRoundTrip() async throws {
         let input = #"{"bookSourceUrl":"https://roundtrip.test","bookSourceName":"扩展源","futureOption":{"token":"keep"},"ruleSearch":"{\"bookList\":\"$.books\",\"name\":\"$.name\",\"bookUrl\":\"$.url\",\"futureRule\":{\"x\":true}}"}"#
         let original = try #require(BookSourceImporter().decode(Data(input.utf8)).first)
@@ -71,7 +80,9 @@ struct RuleEditingCompatibilityTests {
             ("legado://import/importonline", "bookSource"),
             ("legado://import/auto", "bookSource"),
             ("yuedu://booksource/importonline", "bookSource"),
-            ("yuedu://replace/importonline", "replaceRule")
+            ("yuedu://replace/importonline", "replaceRule"),
+            ("yuedu://rsssource/importonline", "rssSource"),
+            ("legado://import/rssSource", "rssSource")
         ]
         for (route, kind) in aliases {
             let input = try RuleImportInput.parse(route + "?src=" + encoded, kind: kind)

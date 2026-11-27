@@ -31,3 +31,28 @@ public struct RSSSortResolver: Sendable {
         return sorts.isEmpty ? [.init(name: "", url: source.sourceUrl)] : sorts
     }
 }
+
+public struct RSSSingleURLResolver: Sendable {
+    private let engine: RuleEngine
+    public init(engine: RuleEngine = .init()) { self.engine = engine }
+
+    public func resolve(_ source: RssSource) async throws -> String {
+        var value = source.sortUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if value.hasPrefix("@js:") || value.hasPrefix("<js>") {
+            let result = await engine.evaluate(value, in: .null, context: .init(baseURL: source.sourceUrl, source: source.bookSourceAdapter))
+            if let error = result.diagnostics.first(where: { $0.severity == .error }) {
+                throw RuleEngineError.malformedRule(rule: value, detail: error.message)
+            }
+            value = result.joinedString?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        if let separator = value.range(of: "::") { value = String(value[separator.upperBound...]) }
+        value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty { value = source.sourceUrl }
+        guard let url = URL(string: value, relativeTo: URL(string: source.sourceUrl))?.absoluteURL,
+              let scheme = url.scheme, !scheme.isEmpty,
+              !["javascript", "data", "file"].contains(scheme.lowercased()) else {
+            throw RuleEngineError.invalidInput(rule: value, expected: "订阅源没有可打开的地址")
+        }
+        return url.absoluteString
+    }
+}

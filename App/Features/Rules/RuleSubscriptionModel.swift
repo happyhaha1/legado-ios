@@ -55,7 +55,7 @@ final class RuleSubscriptionModel: ObservableObject {
         for id in ids {
             guard !Task.isCancelled else { return }
             guard let index = values.firstIndex(where: { $0.id == id }),
-                  values[index].autoUpdate, values[index].type != 1,
+                  values[index].autoUpdate,
                   values[index].update <= now else { continue }
             let elapsedHours = (now - max(values[index].update, 0)) / 3_600_000
             guard Int64(max(values[index].updateInterval, 0)) <= elapsedHours else { continue }
@@ -68,7 +68,7 @@ final class RuleSubscriptionModel: ObservableObject {
                 try Task.checkCancellation()
                 guard values.contains(subscription) else { continue }
                 if subscription.silentUpdate {
-                    switch subscription.type {
+                    switch try resolvedType(subscription.type, data: data) {
                     case 1: try await rssSources.applySilentSubscription(data)
                     case 2: try await replaceRules.applySilentSubscription(data)
                     default: try await bookSources.applySilentSubscription(data)
@@ -95,7 +95,7 @@ final class RuleSubscriptionModel: ObservableObject {
     }
 
     private func hasUpdates(_ data: Data, type: Int, bookSources: SourceLibraryModel, rssSources: RSSLibraryModel, replaceRules: ReplaceRuleLibraryModel) throws -> Bool {
-        switch type {
+        switch try resolvedType(type, data: data) {
         case 1:
             let incoming = try RSSSourceImporter().decode(data).sources
             guard incoming.first?.sourceUrl.isEmpty == false else { throw RSSSourceImportError.invalidSource }
@@ -110,6 +110,26 @@ final class RuleSubscriptionModel: ObservableObject {
             let incoming = try BookSourceImporter().decode(data)
             guard incoming.first?.bookSourceUrl.isEmpty == false else { throw BookSourceImportError.emptyDocument }
             return incoming.contains { value in bookSources.sources.first(where: { $0.bookSourceUrl == value.bookSourceUrl }).map { $0.lastUpdateTime < value.lastUpdateTime } ?? true }
+        }
+    }
+
+    /// `type == 3` is the automatic subscription: inspect the downloaded
+    /// document so RSS sources and purification rules are never treated as
+    /// book sources. Aggregated manifests are left to the app import router.
+    private func resolvedType(_ type: Int, data: Data) throws -> Int {
+        guard type == 3 else { return type }
+        if let document = try? JSONValue.decode(data: data),
+           case .array(let urls)? = document["sourceUrls"], !urls.isEmpty {
+            throw RuleSubscriptionError.manifestNeedsManualImport
+        }
+        do {
+            switch try RuleImportDocumentKind.detect(data) {
+            case .bookSource: return 0
+            case .rssSource: return 1
+            case .replaceRule: return 2
+            }
+        } catch {
+            throw RuleSubscriptionError.undetectableAutomaticType
         }
     }
     private func persist(_ updated: [RuleSub]) async -> Bool {
@@ -137,5 +157,16 @@ final class RuleSubscriptionModel: ObservableObject {
         if saveGeneration == generation { saveTask = nil }
         pendingIDs.formIntersection(Set(values.map(\.id)))
         return succeeded
+    }
+}
+
+private enum RuleSubscriptionError: LocalizedError {
+    case manifestNeedsManualImport
+    case undetectableAutomaticType
+    var errorDescription: String? {
+        switch self {
+        case .manifestNeedsManualImport: "自动订阅是包含多个链接的清单，请在“订阅”页手动导入"
+        case .undetectableAutomaticType: "无法识别订阅内容类型，请在“订阅”页手动导入"
+        }
     }
 }

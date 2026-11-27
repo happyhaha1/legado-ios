@@ -68,7 +68,7 @@ struct RSSSourceEditorView: View {
                 optionalField("搜索URL", \.searchUrl, axis: .vertical)
             }
         }
-        .navigationTitle(originalURL == nil ? "新建RSS源" : "编辑RSS源")
+        .navigationTitle(originalURL == nil ? "新建订阅源" : "编辑订阅源")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {

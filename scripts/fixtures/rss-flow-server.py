@@ -15,7 +15,28 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
         key = query.get("key", [""])[0]
         page = query.get("page", ["1"])[0]
-        if parsed.path == "/source.json":
+        if parsed.path == "/portal":
+            rss_link = "yuedu://rsssource/importonline?src=" + urllib.parse.quote(BASE_URL + "/linked-source.json", safe="")
+            book_link = "legado://import/auto?src=" + urllib.parse.quote(BASE_URL + "/book-source.json", safe="")
+            body = ("<!doctype html><html lang='zh'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                    "<h1>订阅仓库测试</h1>"
+                    f"<p><a target='_blank' href='{rss_link}'>导入网页订阅源</a></p>"
+                    f"<p><button onclick=\"window.open('{book_link}')\">导入网页小说书源</button></p></html>").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if parsed.path == "/portal-source.json":
+            payload = {"sourceUrl": BASE_URL + "/portal", "sourceName": "订阅仓库测试", "singleUrl": True,
+                       "sortUrl": "@js:'仓库::" + BASE_URL + "/portal'"}
+        elif parsed.path == "/linked-source.json":
+            payload = {"sourceUrl": BASE_URL + "/linked", "sourceName": "网页导入订阅测试", "singleUrl": True}
+        elif parsed.path == "/book-source.json":
+            payload = {"bookSourceUrl": BASE_URL + "/books", "bookSourceName": "网页导入小说测试", "enabled": False,
+                       "ruleSearch": {"bookList": "$.books", "name": "$.title", "bookUrl": "$.url"}}
+        elif parsed.path == "/source.json":
             self.article_reads.clear()
             payload = {
                 "sourceUrl": BASE_URL,

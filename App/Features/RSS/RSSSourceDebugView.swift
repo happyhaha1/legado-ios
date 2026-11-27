@@ -55,7 +55,7 @@ struct RSSSourceDebugView: View {
                 if let preview = report.contentPreview { Section("正文样本") { Text(preview).textSelection(.enabled) } }
             }
         }
-        .navigationTitle("RSS源调试")
+        .navigationTitle("订阅源调试")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Menu("查看源码", systemImage: "doc.plaintext") {

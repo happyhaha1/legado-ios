@@ -3,6 +3,15 @@ import SwiftUI
 #if SWIFT_PACKAGE
 import LegadoCore
 #endif
+struct RSSSourceImportPreview: Identifiable {
+    let id: UUID
+    let sources: [RssSource]
+
+    init(id: UUID = UUID(), sources: [RssSource]) {
+        self.id = id
+        self.sources = sources
+    }
+}
 
 @MainActor
 final class RSSLibraryModel: ObservableObject {
@@ -12,6 +21,7 @@ final class RSSLibraryModel: ObservableObject {
     @Published private(set) var records: [RssReadRecord] = []
     @Published private(set) var isWorking = false
     @Published var errorMessage: String?
+    @Published var pendingImport: RSSSourceImportPreview?
 
     private var sourceRepository: SQLiteRssSourceRepository { get throws { .init(database: try database) } }
     private var articleRepository: SQLiteRssArticleRepository { get throws { .init(database: try database) } }
@@ -40,7 +50,7 @@ final class RSSLibraryModel: ObservableObject {
     }
 
     private init(databaseError: Error) {
-        let error = LegadoDatabaseError.open("RSS 数据库无法打开：\(databaseError.localizedDescription)。请检查存储空间后重新启动应用。")
+        let error = LegadoDatabaseError.open("订阅数据库无法打开：\(databaseError.localizedDescription)。请检查存储空间后重新启动应用。")
         databaseResult = .failure(error)
         service = .init()
         errorMessage = error.localizedDescription
@@ -60,72 +70,124 @@ final class RSSLibraryModel: ObservableObject {
         } catch { errorMessage = error.localizedDescription }
     }
 
-    func importFiles(_ urls: [URL]) async {
-        await perform {
-            var merged = self.sources
+    func importFiles(_ urls: [URL]) async -> Bool {
+        await stageImport {
+            var visited = Set<String>()
+            var incoming: [RssSource] = []
             for url in urls {
                 let granted = url.startAccessingSecurityScopedResource()
                 defer { if granted { url.stopAccessingSecurityScopedResource() } }
-                let payload = try self.importer.decode(Data(contentsOf: url))
-                merged = try self.importer.merge(payload.sources, into: merged)
-                for remote in payload.subscriptionURLs { merged = try await self.importRemote(remote, existing: merged) }
+                incoming += try await self.resolve(Data(contentsOf: url), visited: &visited)
             }
-            try await self.sourceRepository.save(merged)
-            self.sources = try await self.sourceRepository.all()
+            return incoming
         }
     }
 
-    func importText(_ text: String) async {
-        await perform {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            var merged: [RssSource]
-            if let url = URL(string: trimmed), ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
-                merged = try await self.importRemote(trimmed, existing: self.sources)
-            } else {
-                let payload = try self.importer.decode(Data(trimmed.utf8))
-                merged = try self.importer.merge(payload.sources, into: self.sources)
-                for remote in payload.subscriptionURLs { merged = try await self.importRemote(remote, existing: merged) }
+    func importText(_ text: String) async -> Bool {
+        await stageImport {
+            let input = try RuleImportInput.parse(text, kind: "rssSource")
+            var visited = Set<String>()
+            switch input {
+            case .json(let value):
+                return try await self.resolve(Data(value.utf8), visited: &visited)
+            case .remote(let url, _):
+                visited.insert(url.absoluteString)
+                return try await self.resolve(try await self.fetch(input), visited: &visited)
             }
-            try await self.sourceRepository.save(merged)
-            self.sources = try await self.sourceRepository.all()
         }
     }
 
     func applySilentSubscription(_ data: Data) async throws {
         let incoming = try importer.decode(data).sources
-        var updated = sources
-        for var source in incoming {
-            if let index = updated.firstIndex(where: { $0.sourceUrl == source.sourceUrl }) {
-                guard updated[index].lastUpdateTime < source.lastUpdateTime else { continue }
-                source.sourceGroup = updated[index].sourceGroup
-                updated[index] = source
-            } else { updated.append(source) }
+        let updates = incoming.filter { source in
+            guard let old = sources.first(where: { $0.sourceUrl == source.sourceUrl }) else { return true }
+            return old.lastUpdateTime < source.lastUpdateTime
         }
+        guard !updates.isEmpty else { return }
+        let updated = try importer.merge(updates, into: sources, options: .init())
         try await sourceRepository.save(updated)
         sources = try await sourceRepository.all()
     }
 
-    func setEnabled(_ enabled: Bool, source: RssSource) async {
-        do { try await sourceRepository.setEnabled(enabled, sourceURL: source.sourceUrl); sources = try await sourceRepository.all() }
-        catch { errorMessage = error.localizedDescription }
+    func confirmImport(selectedURLs: Set<String>, options: RSSSourceImportOptions = .init()) async -> Bool {
+        guard let preview = pendingImport else { errorMessage = "没有待确认的订阅源"; return false }
+        let selected = preview.sources.filter { selectedURLs.contains($0.sourceUrl) }
+        guard !selected.isEmpty else { pendingImport = nil; return true }
+        activeOperations += 1
+        isWorking = true
+        defer { activeOperations -= 1; isWorking = activeOperations > 0 }
+        do {
+            let merged = try importer.merge(selected, into: sources, options: options)
+            try await sourceRepository.save(merged)
+            sources = try await sourceRepository.all()
+            pendingImport = nil
+            errorMessage = nil
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
     }
+
+    func moveToTop(_ source: RssSource) async {
+        guard let index = sources.firstIndex(where: { $0.sourceUrl == source.sourceUrl }) else { return }
+        var values = sources
+        let value = values.remove(at: index)
+        values.insert(value, at: 0)
+        for index in values.indices { values[index].customOrder = index }
+        await persist(values)
+    }
+
+    func setEnabled(_ enabled: Bool, source: RssSource) async {
+        await setEnabled(enabled, sources: [source])
+    }
+
+    func setEnabled(_ enabled: Bool, sources selected: [RssSource]) async {
+        guard !selected.isEmpty else { return }
+        let urls = Set(selected.map(\.sourceUrl))
+        var values = sources
+        for index in values.indices where urls.contains(values[index].sourceUrl) {
+            values[index].enabled = enabled
+        }
+        await persist(values)
+    }
+
     func remove(_ source: RssSource) async {
-        do { try await sourceRepository.remove(sourceURL: source.sourceUrl); sources = try await sourceRepository.all() }
-        catch { errorMessage = error.localizedDescription }
+        await remove(sources: [source])
+    }
+
+    func remove(sources selected: [RssSource]) async {
+        guard !selected.isEmpty else { return }
+        let urls = Set(selected.map(\.sourceUrl))
+        var values = sources.filter { !urls.contains($0.sourceUrl) }
+        for index in values.indices { values[index].customOrder = index }
+        await persist(values)
+    }
+
+    func setGroup(_ group: String, sources selected: [RssSource], append: Bool) async {
+        guard !selected.isEmpty else { return }
+        let value = group.trimmingCharacters(in: .whitespacesAndNewlines)
+        if append, value.isEmpty { return }
+        let urls = Set(selected.map(\.sourceUrl))
+        var values = sources
+        for index in values.indices where urls.contains(values[index].sourceUrl) {
+            if append { values[index].addGroups(value) }
+            else { values[index].sourceGroup = value }
+        }
+        await persist(values)
     }
 
     func moveSources(from offsets: IndexSet, to destination: Int) async {
         var values = sources
         values.move(fromOffsets: offsets, toOffset: destination)
         for index in values.indices { values[index].customOrder = index }
-        do { try await sourceRepository.save(values); sources = try await sourceRepository.all() }
-        catch { errorMessage = error.localizedDescription }
+        await persist(values)
     }
 
     func save(_ value: RssSource, replacing originalURL: String?) async -> Bool {
         let name = value.sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
         let url = value.sourceUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !url.isEmpty else { errorMessage = "源名称和URL不能为空"; return false }
+        guard !name.isEmpty, !url.isEmpty else { errorMessage = "订阅名称和URL不能为空"; return false }
         do {
             var source = value; source.sourceName = name; source.sourceUrl = url
             let original = originalURL.flatMap { key in sources.first { $0.sourceUrl == key } }
@@ -298,16 +360,63 @@ final class RSSLibraryModel: ObservableObject {
         catch { errorMessage = error.localizedDescription }
     }
 
-    private func importRemote(_ value: String, existing: [RssSource]) async throws -> [RssSource] {
-        let withoutUA = value.hasSuffix("#requestWithoutUA")
-        let raw = withoutUA ? String(value.dropLast("#requestWithoutUA".count)) : value
-        guard let url = URL(string: raw) else { throw URLError(.badURL) }
-        var request = URLRequest(url: url)
-        if withoutUA { request.setValue("", forHTTPHeaderField: "User-Agent") }
+    private func fetch(_ input: RuleImportInput) async throws -> Data {
+        guard let request = input.request() else { throw URLError(.badURL) }
         let (data, response) = try await URLSessionHTTPTransport.shared.download(for: request)
         guard (response as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) != false else { throw URLError(.badServerResponse) }
+        return data
+    }
+    private func download(_ value: String) async throws -> Data {
+        try await fetch(try RuleImportInput.parse(value, kind: "rssSource"))
+    }
+    private func resolve(_ data: Data, visited: inout Set<String>) async throws -> [RssSource] {
         let payload = try importer.decode(data)
-        return try importer.merge(payload.sources, into: existing)
+        var sources = payload.sources
+        for remote in payload.subscriptionURLs {
+            let key: String
+            switch try RuleImportInput.parse(remote, kind: "rssSource") {
+            case .remote(let url, _): key = url.absoluteString
+            case .json: key = remote
+            }
+            guard visited.insert(key).inserted else { throw RSSSourceImportError.cyclicReference(key) }
+            sources += try await resolve(try await download(remote), visited: &visited)
+        }
+        return sources
+    }
+    private func stageImport(_ operation: () async throws -> [RssSource]) async -> Bool {
+        activeOperations += 1
+        isWorking = true
+        defer { activeOperations -= 1; isWorking = activeOperations > 0 }
+        do {
+            let incoming = normalized(try await operation())
+            guard !incoming.isEmpty else { throw RSSSourceImportError.invalidSource }
+            pendingImport = .init(sources: incoming)
+            errorMessage = nil
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+    private func normalized(_ incoming: [RssSource]) -> [RssSource] {
+        var order: [String] = []
+        var values: [String: RssSource] = [:]
+        for var source in incoming {
+            source.sourceUrl = source.sourceUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !source.sourceUrl.isEmpty else { continue }
+            let name = source.sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            source.sourceName = name.isEmpty ? source.sourceUrl : name
+            if values[source.sourceUrl] == nil { order.append(source.sourceUrl) }
+            values[source.sourceUrl] = source
+        }
+        return order.compactMap { values[$0] }
+    }
+    private func persist(_ values: [RssSource]) async {
+        do {
+            try await sourceRepository.save(values)
+            sources = try await sourceRepository.all()
+            errorMessage = nil
+        } catch { errorMessage = error.localizedDescription }
     }
     private func perform(isCurrent: () -> Bool = { true }, _ operation: () async throws -> Void) async {
         activeOperations += 1

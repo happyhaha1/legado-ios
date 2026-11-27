@@ -11,6 +11,7 @@ enum RSSWebAction {
 }
 
 struct RSSWebReaderView: UIViewRepresentable {
+    @Environment(\.openURL) private var openURL
     let mode: RSSReadingMode
     let source: RssSource
     let onTextChange: (String) -> Void
@@ -23,7 +24,11 @@ struct RSSWebReaderView: UIViewRepresentable {
         self.onAction = onAction
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(source: source, onTextChange: onTextChange, onAction: onAction) }
+    func makeCoordinator() -> Coordinator {
+        let coordinator = Coordinator(source: source, onTextChange: onTextChange, onAction: onAction)
+        coordinator.openURL = { openURL($0) }
+        return coordinator
+    }
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
@@ -56,6 +61,7 @@ struct RSSWebReaderView: UIViewRepresentable {
         context.coordinator.update(source: source)
         context.coordinator.onTextChange = onTextChange
         context.coordinator.onAction = onAction
+        context.coordinator.openURL = { openURL($0) }
         context.coordinator.loadIfChanged(mode: mode, in: webView)
     }
 
@@ -70,6 +76,7 @@ struct RSSWebReaderView: UIViewRepresentable {
         private var source: RssSource
         var onTextChange: (String) -> Void
         var onAction: (RSSWebAction) -> Void
+        var openURL: (URL) -> Void = { UIApplication.shared.open($0) }
         private var signature = ""
         private var rulesInstalled = false
         private let htmlProcessor = RSSHTMLProcessor()
@@ -255,12 +262,23 @@ struct RSSWebReaderView: UIViewRepresentable {
             guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
             let scheme = url.scheme?.lowercased() ?? ""
             if !["http", "https", "file", "data", "about"].contains(scheme) {
-                UIApplication.shared.open(url); decisionHandler(.cancel); return
+                openURL(url); decisionHandler(.cancel); return
             }
             if navigationAction.navigationType == .linkActivated, shouldOverride(url.absoluteString) {
                 decisionHandler(.cancel); return
             }
             decisionHandler(.allow)
+        }
+
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            guard let url = navigationAction.request.url else { return nil }
+            if ["http", "https", "about"].contains(url.scheme?.lowercased() ?? "") {
+                if !shouldOverride(url.absoluteString) { webView.load(navigationAction.request) }
+            } else {
+                openURL(url)
+            }
+            return nil
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {

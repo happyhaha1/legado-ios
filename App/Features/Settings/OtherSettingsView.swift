@@ -112,7 +112,7 @@ struct NetworkSettingsView: View {
                     .textInputAutocapitalization(.never).disableAutocorrection(true)
                     .accessibilityLabel("User-Agent")
             } header: { Text("默认 User-Agent") } footer: {
-                Text("书源或 RSS 单独设置的 UA 优先于此项。")
+                Text("书源或订阅源单独设置的 UA 优先于此项。")
             }
             Section {
                 TextField("例如 http://127.0.0.1:7890", text: $settings.proxy)

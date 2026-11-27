@@ -201,16 +201,18 @@ final class DarkModeUITests: XCTestCase {
     func testDarkRSSAndBlackPhotoViewerInLightAppearance() throws {
         continueAfterFailure = false
         let app = launch(["-uiDemoTab", "rss", "-themeMode", "2"])
-        XCTAssertTrue(app.navigationBars["RSS"].waitForExistence(timeout: 10))
-        for tab in ["订阅", "收藏", "记录"] {
-            app.segmentedControls.buttons[tab].tap()
-            try captureDarkPage(app, name: "RSS \(tab)")
+        XCTAssertTrue(app.navigationBars["订阅"].waitForExistence(timeout: 10))
+        try captureDarkPage(app, name: "Subscription grid")
+        for (identifier, title) in [("rss.action.favorites", "收藏"), ("rss.action.records", "阅读记录")] {
+            app.buttons[identifier].tap()
+            XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5))
+            try captureDarkPage(app, name: title)
+            app.navigationBars[title].buttons["订阅"].tap()
         }
-        app.segmentedControls.buttons["订阅"].tap()
-        app.buttons["RSS操作"].tap()
-        app.buttons["新建RSS源"].tap()
-        XCTAssertTrue(app.navigationBars["新建RSS源"].waitForExistence(timeout: 5))
-        try captureDarkPage(app, name: "RSS source editor")
+        app.buttons["rss.menu.actions"].tap()
+        app.buttons["新建订阅源"].tap()
+        XCTAssertTrue(app.navigationBars["新建订阅源"].waitForExistence(timeout: 5))
+        try captureDarkPage(app, name: "Subscription source editor")
         app.terminate()
 
         app.launchArguments = ["-uiDemo", "-uiDemoTab", "rss-photo", "-themeMode", "1"]

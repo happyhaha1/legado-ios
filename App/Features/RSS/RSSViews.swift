@@ -6,127 +6,360 @@ import Photos
 
 struct RSSHomeView: View {
     @EnvironmentObject private var library: RSSLibraryModel
-    @State private var section = 0
     @State private var searchText = ""
+    @State private var selectedGroup: String?
     @State private var showsFiles = false
     @State private var showsTextImport = false
-    @State private var showsExport = false
-    @State private var confirmsClear = false
-    @State private var editingStar: RssStar?
+    @State private var pendingDelete: RssSource?
+    @State private var queuedPreview: RSSSourceImportPreview?
 
     var body: some View {
-        let content = AnyView(VStack(spacing: 0) {
-            Picker("RSS页面", selection: $section) {
-                Text("订阅").tag(0); Text("收藏").tag(1); Text("记录").tag(2)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                shortcutLinks
+                readingRecordsLink
+                if !availableGroups.isEmpty { groupPicker }
+                if filteredSources.isEmpty { emptyState } else { sourceGrid }
+                if enabledSources.count < library.sources.count {
+                    Text("仅显示已启用的订阅，可在“管理订阅”中启用更多。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
-            .pickerStyle(.segmented).padding()
-            selectedList
-        })
-        let navigation = AnyView(content
-            .navigationTitle("RSS")
-            .searchable(text: $searchText, prompt: section == 0 ? "搜索订阅源" : "搜索文章"))
-        let actions = AnyView(navigation.toolbar {
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 28)
+        }
+        .background(ReadingTheme.canvas)
+        .navigationTitle("订阅")
+        .searchable(text: $searchText, prompt: "搜索订阅名称或地址")
+        .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Menu("RSS操作", systemImage: "ellipsis.circle") {
-                    NavigationLink { RSSSourceEditorView() } label: { Label("新建RSS源", systemImage: "plus") }
-                    NavigationLink { RuleSubscriptionView() } label: { Label("规则订阅", systemImage: "link") }
+                Menu {
                     Button("导入文件", systemImage: "doc.badge.plus") { showsFiles = true }
                     Button("URL或粘贴JSON", systemImage: "link.badge.plus") { showsTextImport = true }
-                    Button("导出全部RSS源", systemImage: "square.and.arrow.up") { showsExport = true }
+                    NavigationLink { RSSSourceEditorView() } label: { Label("新建订阅源", systemImage: "plus") }
+                } label: {
+                    Label("订阅操作", systemImage: "ellipsis.circle")
                 }
+                .accessibilityIdentifier("rss.menu.actions")
             }
-            ToolbarItem(placement: .primaryAction) { if section == 0 { EditButton() } }
             ToolbarItem(placement: .primaryAction) {
-                if section == 1, !library.stars.isEmpty { Button("清空收藏", systemImage: "trash", role: .destructive) { confirmsClear = true } }
-                else if section == 2, !library.records.isEmpty { Button("清空记录", systemImage: "trash", role: .destructive) { confirmsClear = true } }
+                NavigationLink { RSSSourceManagementView() } label: {
+                    Label("管理订阅", systemImage: "slider.horizontal.3")
+                }
             }
-        })
-        let importing = AnyView(actions.fileImporter(isPresented: $showsFiles, allowedContentTypes: [.json, .text], allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result { Task { await library.importFiles(urls) } }
-            if case .failure(let error) = result { library.errorMessage = error.localizedDescription }
-        })
-        let sheets = AnyView(importing
-            .sheet(isPresented: $showsTextImport) { RSSImportSheet() }
-            .sheet(item: $editingStar) { value in
-                RSSStarEditSheet(star: value, save: { updated in
-                    Task { await library.saveStar(updated) }
-                })
-            })
-        let exporting = AnyView(sheets.fileExporter(isPresented: $showsExport, document: RSSExportDocument(sources: library.sources), contentType: UTType.json, defaultFilename: "rssSources") { result in
-            if case .failure(let error) = result { library.errorMessage = error.localizedDescription }
-        })
-        let status = AnyView(exporting
-            .overlay { if library.isWorking { ProgressView().controlSize(.large) } }
-            .alert("RSS操作失败", isPresented: Binding(get: { library.errorMessage != nil }, set: { if !$0 { library.errorMessage = nil } })) {
-            Button("好") { library.errorMessage = nil }
-        } message: { Text(library.errorMessage ?? "") })
-        return status.confirmationDialog(section == 1 ? "确定清空全部RSS收藏？" : "确定清空全部RSS阅读记录？", isPresented: $confirmsClear, titleVisibility: Visibility.visible) {
-            Button("清空", role: .destructive) { Task { if section == 1 { await library.clearStars() } else { await library.clearRecords() } } }
-            Button("取消", role: .cancel) {}
+        }
+        .fileImporter(isPresented: $showsFiles, allowedContentTypes: [.json, .text], allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls):
+                Task { _ = await library.importFiles(urls) }
+            case .failure(let error):
+                library.errorMessage = error.localizedDescription
+            }
+        }
+        .sheet(isPresented: $showsTextImport, onDismiss: resumeQueuedImport) {
+            RSSImportSheet { preview in
+                queuedPreview = preview
+            }
+        }
+        .alert("订阅操作失败", isPresented: Binding(
+            get: { library.errorMessage != nil },
+            set: { if !$0 { library.errorMessage = nil } }
+        )) {
+            Button("好", role: .cancel) { library.errorMessage = nil }
+        } message: {
+            Text(library.errorMessage ?? "")
+        }
+        .confirmationDialog("删除订阅", isPresented: Binding(
+            get: { pendingDelete != nil },
+            set: { if !$0 { pendingDelete = nil } }
+        ), presenting: pendingDelete) { source in
+            Button("删除「\(source.sourceName)」", role: .destructive) {
+                Task { await library.remove(source) }
+                pendingDelete = nil
+            }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        } message: { _ in
+            Text("该订阅及其排序设置将被移除，无法撤销。")
         }
     }
 
-    @ViewBuilder
-    private var selectedList: some View {
-        switch section {
-        case 1: starList
-        case 2: recordList
-        default: sourceList
+    private func resumeQueuedImport() {
+        guard let preview = queuedPreview else { return }
+        queuedPreview = nil
+        library.pendingImport = preview
+    }
+
+    private var enabledSources: [RssSource] { library.sources.filter(\.enabled) }
+
+    private var availableGroups: [String] {
+        var seen = Set<String>()
+        return enabledSources.flatMap(\.groups).filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    private var filteredSources: [RssSource] {
+        enabledSources.filter { source in
+            if let group = selectedGroup, !source.groups.contains(group) { return false }
+            return searchText.isEmpty
+                || source.sourceName.localizedCaseInsensitiveContains(searchText)
+                || source.sourceUrl.localizedCaseInsensitiveContains(searchText)
+                || source.groups.contains { $0.localizedCaseInsensitiveContains(searchText) }
         }
     }
 
-    private var sourceList: some View {
-        List {
-            if filteredSources.isEmpty {
-                ReadingUnavailableView("还没有RSS源", systemImage: "dot.radiowaves.left.and.right", description: Text("从文件、URL或剪贴板导入 RSS 源。"))
+    private var shortcutLinks: some View {
+        HStack(spacing: 12) {
+            NavigationLink { RuleSubscriptionView() } label: {
+                shortcutCard("规则订阅", "自动抓取更新", "bolt.horizontal.circle")
             }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("rss.action.rules")
+            NavigationLink { RSSStarListView() } label: {
+                shortcutCard("收藏", "\(library.stars.count) 条收藏", "star.circle")
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("rss.action.favorites")
+        }
+    }
+
+    private func shortcutCard(_ title: String, _ subtitle: String, _ icon: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(ReadingTheme.accent)
+                .frame(width: 38, height: 38)
+                .background(ReadingTheme.accentSoft, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ReadingTheme.paper, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(ReadingTheme.separator))
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var readingRecordsLink: some View {
+        NavigationLink { RSSRecordListView() } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(ReadingTheme.accent)
+                    .accessibilityHidden(true)
+                Text("阅读记录").font(.subheadline.weight(.medium)).foregroundStyle(ReadingTheme.ink)
+                Spacer(minLength: 8)
+                Text("\(library.records.count) 条").font(.caption).foregroundStyle(.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(ReadingTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(ReadingTheme.separator))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("rss.action.records")
+    }
+
+    private var groupPicker: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                groupChip("全部", value: nil)
+                ForEach(availableGroups, id: \.self) { group in
+                    groupChip(group, value: group)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func groupChip(_ title: String, value: String?) -> some View {
+        Button { selectedGroup = value } label: {
+            Text(title)
+                .font(.subheadline)
+                .lineLimit(1)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .foregroundStyle(selectedGroup == value ? ReadingTheme.onAccent : ReadingTheme.ink)
+                .background(
+                    selectedGroup == value ? AnyShapeStyle(ReadingTheme.accentFill) : AnyShapeStyle(ReadingTheme.surface),
+                    in: Capsule()
+                )
+                .overlay(Capsule().stroke(ReadingTheme.separator))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selectedGroup == value ? .isSelected : [])
+    }
+
+    private var sourceGrid: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 76, maximum: 132), spacing: 12, alignment: .top)], spacing: 12) {
             ForEach(filteredSources) { source in
-                NavigationLink { RSSSourceDestinationView(sourceURL: source.sourceUrl) } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack { Text(source.sourceName).font(.headline); Spacer(); if !source.enabled { Text("停用").font(.caption).foregroundStyle(.secondary) } }
-                        Text(source.sourceUrl).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        if let group = source.sourceGroup, !group.isEmpty { Text(group).font(.caption2).foregroundStyle(ReadingTheme.accent) }
-                    }.padding(.vertical, 3)
-                }
-                .swipeActions(edge: .leading) {
-                    Button(source.enabled ? "停用" : "启用") { Task { await library.setEnabled(!source.enabled, source: source) } }.tint(.orange)
-                }
-                .swipeActions {
-                    Button("删除", role: .destructive) { Task { await library.remove(source) } }
-                }
-                .contextMenu {
-                    NavigationLink { RSSSourceEditorView(source: source) } label: { Label("编辑", systemImage: "pencil") }
-                }
-                .moveDisabled(!searchText.isEmpty)
+                sourceCell(source)
             }
-            .onMove { offsets, destination in Task { await library.moveSources(from: offsets, to: destination) } }
-        }.listStyle(.plain)
+        }
     }
 
-    private var starList: some View {
+    private func sourceCell(_ source: RssSource) -> some View {
+        NavigationLink { RSSSourceDestinationView(source: source) } label: {
+            VStack(spacing: 8) {
+                RSSSourceIconView(source: source, size: 48)
+                Text(source.sourceName)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ReadingTheme.ink)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, minHeight: 30, alignment: .top)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .top)
+            .background(ReadingTheme.paper, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(ReadingTheme.separator))
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("rss.source." + source.sourceUrl)
+        .accessibilityLabel(source.sourceName)
+        .contextMenu {
+            Button("置顶", systemImage: "arrow.up.to.line") {
+                Task { await library.moveToTop(source) }
+            }
+            NavigationLink { RSSSourceEditorView(source: source) } label: {
+                Label("编辑", systemImage: "pencil")
+            }
+            if let login = source.loginUrl, !login.isEmpty {
+                Button("登录", systemImage: "person.crop.circle") {
+                    if let url = URL(string: login) { UIApplication.shared.open(url) }
+                }
+            }
+            Button("停用", systemImage: "pause.circle") {
+                Task { await library.setEnabled(false, source: source) }
+            }
+            Button("删除", systemImage: "trash", role: .destructive) {
+                pendingDelete = source
+            }
+        }
+    }
+
+    private var emptyState: some View {
+        ReadingUnavailableView {
+            Label(library.sources.isEmpty ? "没有订阅" : "没有可显示的订阅", systemImage: "dot.radiowaves.left.and.right")
+        } description: {
+            Text(library.sources.isEmpty
+                 ? "尚未导入订阅。可从文件或 URL 导入订阅源，也可以手动新建。"
+                 : enabledSources.isEmpty
+                 ? "订阅源均已停用，可在“管理订阅”中重新启用。"
+                 : "没有匹配的订阅，试试其他关键词或分组。")
+        } actions: {
+            HStack(spacing: 10) {
+                Button("导入文件") { showsFiles = true }
+                Button("粘贴或URL导入") { showsTextImport = true }
+                NavigationLink("新建订阅源") { RSSSourceEditorView() }
+            }
+            .readingSecondaryButtonStyle()
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 40)
+    }
+}
+
+private struct RSSStarListView: View {
+    @EnvironmentObject private var library: RSSLibraryModel
+    @State private var searchText = ""
+    @State private var editingStar: RssStar?
+    @State private var confirmsClear = false
+
+    private var filteredStars: [RssStar] {
+        library.stars.filter { searchText.isEmpty || $0.title.localizedCaseInsensitiveContains(searchText) }
+    }
+
+    var body: some View {
         List {
             ForEach(filteredStars) { star in
                 Group {
                     if let source = library.sources.first(where: { $0.sourceUrl == star.origin }) {
-                        NavigationLink { RSSArticleDetailView(article: star.article, source: source) } label: { RSSArticleRow(article: star.article) }
-                    } else { RSSArticleRow(article: star.article) }
-                }.swipeActions(edge: .leading) { Button("编辑", systemImage: "pencil") { editingStar = star }.tint(.blue) }
-            }.onDelete { offsets in
+                        NavigationLink { RSSArticleDetailView(article: star.article, source: source) } label: {
+                            RSSArticleRow(article: star.article)
+                        }
+                    } else {
+                        RSSArticleRow(article: star.article)
+                    }
+                }
+                .swipeActions(edge: .leading) {
+                    Button("编辑", systemImage: "pencil") { editingStar = star }.tint(ReadingTheme.accent)
+                }
+            }
+            .onDelete { offsets in
                 let values = offsets.map { filteredStars[$0] }
                 Task { for value in values { await library.removeStar(value) } }
             }
-        }.overlay { if filteredStars.isEmpty { ReadingUnavailableView("没有收藏", systemImage: "star") } }.listStyle(.plain)
+        }
+        .overlay { if filteredStars.isEmpty { ReadingUnavailableView("没有收藏", systemImage: "star") } }
+        .listStyle(.plain)
+        .navigationTitle("收藏")
+        .searchable(text: $searchText, prompt: "搜索收藏")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                if !library.stars.isEmpty {
+                    Button("清空收藏", systemImage: "trash", role: .destructive) { confirmsClear = true }
+                }
+            }
+        }
+        .sheet(item: $editingStar) { value in
+            RSSStarEditSheet(star: value, save: { updated in
+                Task { await library.saveStar(updated) }
+            })
+        }
+        .confirmationDialog("确定清空全部收藏？", isPresented: $confirmsClear, titleVisibility: .visible) {
+            Button("清空", role: .destructive) { Task { await library.clearStars() } }
+            Button("取消", role: .cancel) {}
+        }
     }
-    private var recordList: some View {
+}
+
+private struct RSSRecordListView: View {
+    @EnvironmentObject private var library: RSSLibraryModel
+    @State private var searchText = ""
+    @State private var confirmsClear = false
+
+    private var filteredRecords: [RssReadRecord] {
+        library.records.filter { searchText.isEmpty || ($0.title ?? "").localizedCaseInsensitiveContains(searchText) }
+    }
+
+    var body: some View {
         List(filteredRecords) { record in
             if let source = library.sources.first(where: { $0.sourceUrl == record.origin }) {
-                NavigationLink { RSSArticleDetailView(article: record.article, source: source) } label: { RSSArticleRow(article: record.article) }
-            } else { RSSArticleRow(article: record.article) }
-        }.overlay { if filteredRecords.isEmpty { ReadingUnavailableView("没有阅读记录", systemImage: "clock") } }.listStyle(.plain)
+                NavigationLink { RSSArticleDetailView(article: record.article, source: source) } label: {
+                    RSSArticleRow(article: record.article)
+                }
+            } else {
+                RSSArticleRow(article: record.article)
+            }
+        }
+        .overlay { if filteredRecords.isEmpty { ReadingUnavailableView("没有阅读记录", systemImage: "clock") } }
+        .listStyle(.plain)
+        .navigationTitle("阅读记录")
+        .searchable(text: $searchText, prompt: "搜索阅读记录")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                if !library.records.isEmpty {
+                    Button("清空记录", systemImage: "trash", role: .destructive) { confirmsClear = true }
+                }
+            }
+        }
+        .confirmationDialog("确定清空全部阅读记录？", isPresented: $confirmsClear, titleVisibility: .visible) {
+            Button("清空", role: .destructive) { Task { await library.clearRecords() } }
+            Button("取消", role: .cancel) {}
+        }
     }
-    private var filteredSources: [RssSource] { library.sources.filter { searchText.isEmpty || $0.sourceName.localizedCaseInsensitiveContains(searchText) || $0.sourceUrl.localizedCaseInsensitiveContains(searchText) || ($0.sourceGroup ?? "").localizedCaseInsensitiveContains(searchText) } }
-    private var filteredStars: [RssStar] { library.stars.filter { searchText.isEmpty || $0.title.localizedCaseInsensitiveContains(searchText) } }
-    private var filteredRecords: [RssReadRecord] { library.records.filter { searchText.isEmpty || ($0.title ?? "").localizedCaseInsensitiveContains(searchText) } }
 }
 
 private struct RSSArticleListView: View {
@@ -200,20 +433,118 @@ private struct RSSArticleListView: View {
 
 private struct RSSSourceDestinationView: View {
     @EnvironmentObject private var library: RSSLibraryModel
-    let sourceURL: String
+    @Environment(\.openURL) private var openURL
+    let source: RssSource
+    @State private var resolvedMode: RSSReadingMode?
+    @State private var isLoading = false
+    @State private var errorText: String?
+    @State private var externalURLText: String?
+
+    private var currentSource: RssSource {
+        library.sources.first(where: { $0.sourceUrl == source.sourceUrl }) ?? source
+    }
+
+    private var isAvailable: Bool {
+        library.sources.contains { $0.sourceUrl == source.sourceUrl }
+    }
+
     var body: some View {
-        // NavigationLink can retain its destination after a source is replaced
-        // by an import. Resolve current rules through the shared library.
-        if let source = library.sources.first(where: { $0.sourceUrl == sourceURL }) {
-            if source.singleUrl {
-                RSSStandaloneReaderView(source: source, mode: .web(url: source.sourceUrl))
-            } else if let mode = try? RSSStartPageResolver().resolve(source) {
-                RSSStandaloneReaderView(source: source, mode: mode)
+        Group {
+            if !isAvailable {
+                ReadingUnavailableView("订阅源已删除", systemImage: "newspaper")
+            } else if currentSource.singleUrl {
+                singleURLBody
+            } else if let mode = try? RSSStartPageResolver().resolve(currentSource) {
+                RSSStandaloneReaderView(source: currentSource, mode: mode)
             } else {
-                RSSArticleListView(source: source)
+                RSSArticleListView(source: currentSource)
             }
+        }
+        .task(id: source.sourceUrl) { await resolveSingleURLIfNeeded() }
+    }
+
+    @ViewBuilder
+    private var singleURLBody: some View {
+        if let mode = resolvedMode {
+            RSSStandaloneReaderView(source: currentSource, mode: mode)
+        } else if isLoading {
+            ProgressView("正在解析订阅地址…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let errorText {
+            retryState(message: errorText, raw: nil)
+        } else if let externalURLText {
+            retryState(message: "已请求打开外部应用", raw: externalURLText)
         } else {
-            ReadingUnavailableView("订阅源已删除", systemImage: "newspaper")
+            ProgressView("正在解析订阅地址…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func retryState(message: String, raw: String?) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.largeTitle)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.headline)
+                .multilineTextAlignment(.center)
+            if let raw {
+                Text(raw)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .textSelection(.enabled)
+            }
+            HStack(spacing: 12) {
+                Button("重试") { Task { await resolveSingleURL(force: true) } }
+                    .buttonStyle(.borderedProminent)
+                    .tint(ReadingTheme.accent)
+                if let raw, let url = URL(string: raw), url.scheme != nil {
+                    Button("用其他应用打开") { openURL(url) { _ in } }
+                        .buttonStyle(.bordered)
+                }
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func resolveSingleURLIfNeeded() async {
+        guard currentSource.singleUrl,
+              resolvedMode == nil,
+              errorText == nil,
+              externalURLText == nil,
+              !isLoading else { return }
+        await resolveSingleURL(force: false)
+    }
+
+    @MainActor
+    private func resolveSingleURL(force: Bool) async {
+        if force {
+            resolvedMode = nil
+            errorText = nil
+            externalURLText = nil
+        }
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            let raw = try await RSSSingleURLResolver().resolve(currentSource)
+            guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(), !scheme.isEmpty else {
+                errorText = "解析到的地址无效：\(raw)"
+                return
+            }
+            if scheme == "http" || scheme == "https" {
+                resolvedMode = .web(url: raw)
+            } else {
+                externalURLText = raw
+                openURL(url) { accepted in
+                    guard !accepted else { return }
+                    Task { @MainActor in errorText = "系统无法打开链接：\(raw)" }
+                }
+            }
+        } catch {
+            errorText = error.localizedDescription
         }
     }
 }
@@ -593,16 +924,113 @@ private final class RSSSpeechController: NSObject, ObservableObject, AVSpeechSyn
 private struct RSSImportSheet: View {
     @EnvironmentObject private var library: RSSLibraryModel
     @Environment(\.dismiss) private var dismiss
+    let onStaged: (RSSSourceImportPreview) -> Void
     @State private var text = ""
+    @State private var isSubmitting = false
+    @State private var errorText: String?
+
+    init(onStaged: @escaping (RSSSourceImportPreview) -> Void) {
+        self.onStaged = onStaged
+    }
+
     var body: some View {
         ReadingNavigationStack {
-            TextEditor(text: $text).font(.system(.body, design: .monospaced)).padding()
-                .navigationTitle("导入RSS源")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                    ToolbarItem(placement: .confirmationAction) { Button("导入") { Task { await library.importText(text); dismiss() } }.disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
+            VStack(spacing: 0) {
+                TextEditor(text: $text)
+                    .font(.system(.body, design: .monospaced))
+                    .padding()
+                Text("支持粘贴 URL、JSON 数组或订阅内容。解析后可确认要导入的候选订阅。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+                    .padding(.bottom, 10)
+            }
+            .overlay { if isSubmitting { ProgressView().controlSize(.large) } }
+            .navigationTitle("导入订阅源")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
                 }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("确认导入") { Task { await submit() } }
+                        .accessibilityIdentifier("rss.import.entry.confirm")
+                        .disabled(isSubmitting || trimmedText.isEmpty)
+                }
+            }
+            .alert("导入失败", isPresented: Binding(
+                get: { errorText != nil },
+                set: { if !$0 { errorText = nil } }
+            )) {
+                Button("好", role: .cancel) { errorText = nil }
+            } message: {
+                Text(errorText ?? "")
+            }
         }
+    }
+
+    private var trimmedText: String {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    @MainActor
+    private func submit() async {
+        isSubmitting = true
+        defer { isSubmitting = false }
+        guard await library.importText(text) else {
+            errorText = library.errorMessage ?? "未能解析订阅内容，请检查后重试。"
+            library.errorMessage = nil
+            return
+        }
+        if let preview = library.pendingImport {
+            onStaged(preview)
+            library.pendingImport = nil
+        }
+        dismiss()
+    }
+}
+
+private struct RSSSourceIconView: View {
+    let source: RssSource
+    let size: CGFloat
+
+    var body: some View {
+        Group {
+            if let url = iconURL {
+                AsyncImage(url: url) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFit()
+                    default:
+                        fallback
+                    }
+                }
+            } else {
+                fallback
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
+        .accessibilityHidden(true)
+    }
+
+    private var iconURL: URL? {
+        let raw = source.sourceIcon.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        if let absolute = URL(string: raw),
+           let scheme = absolute.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            return absolute
+        }
+        return URL(string: raw, relativeTo: URL(string: source.sourceUrl))?.absoluteURL
+    }
+
+    private var fallback: some View {
+        Image(systemName: "dot.radiowaves.left.and.right")
+            .font(.system(size: size * 0.55, weight: .medium))
+            .foregroundStyle(ReadingTheme.accent)
+            .frame(width: size, height: size)
+            .background(ReadingTheme.accentSoft, in: RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
     }
 }
 
@@ -628,7 +1056,7 @@ private struct RSSStarEditSheet: View {
                 TextField("标题", text: $value.title)
                 TextField("分组", text: $value.group)
                 ReadingLabeledContent("链接", value: value.link).textSelection(.enabled)
-            }.navigationTitle("编辑RSS收藏").toolbar {
+            }.navigationTitle("编辑收藏").toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("保存") { save(value); dismiss() }.disabled(value.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
             }
@@ -638,4 +1066,619 @@ private struct RSSStarEditSheet: View {
 
 private extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+struct RSSSourceManagementView: View {
+    @EnvironmentObject private var library: RSSLibraryModel
+    @State private var searchText = ""
+    @State private var selectedGroup: String?
+    @State private var isSelecting = false
+    @State private var selection = Set<String>()
+    @State private var showsGroupManager = false
+    @State private var showsGroupAssign = false
+    @State private var showsExport = false
+    @State private var confirmsBatchDelete = false
+    @State private var pendingDelete: RssSource?
+
+    private var groups: [String] {
+        var seen = Set<String>()
+        return library.sources.flatMap(\.groups).filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    private var filteredSources: [RssSource] {
+        library.sources.filter { source in
+            if let group = selectedGroup, !source.groups.contains(group) { return false }
+            return searchText.isEmpty
+                || source.sourceName.localizedCaseInsensitiveContains(searchText)
+                || source.sourceUrl.localizedCaseInsensitiveContains(searchText)
+                || source.groups.contains { $0.localizedCaseInsensitiveContains(searchText) }
+        }
+    }
+
+    private var selectedSources: [RssSource] {
+        library.sources.filter { selection.contains($0.sourceUrl) }
+    }
+
+    var body: some View {
+        List {
+            if !groups.isEmpty { groupFilterRow }
+            Section {
+                ForEach(filteredSources) { source in
+                    managementRow(source)
+                }
+                .onDelete(perform: deleteAt)
+                .onMove(perform: move)
+            } header: {
+                Text("\(filteredSources.count) 个订阅")
+            } footer: {
+                Text("共 \(library.sources.count) 个订阅，\(library.sources.filter(\.enabled).count) 个已启用。")
+            }
+        }
+        .listStyle(.plain)
+        .searchable(text: $searchText, prompt: "搜索订阅名称、地址或分组")
+        .navigationTitle("订阅源管理")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button(isSelecting ? "完成" : "选择") {
+                    withAnimation {
+                        isSelecting.toggle()
+                        selection.removeAll()
+                    }
+                }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                if !isSelecting { EditButton() }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                if !isSelecting {
+                    Menu {
+                        NavigationLink { RSSSourceEditorView() } label: {
+                            Label("新建订阅源", systemImage: "plus")
+                        }
+                        Button("分组管理", systemImage: "folder") { showsGroupManager = true }
+                    } label: {
+                        Label("更多", systemImage: "ellipsis.circle")
+                    }
+                }
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if isSelecting { batchBar }
+        }
+        .sheet(isPresented: $showsGroupManager) { RSSSubscriptionGroupManagerView() }
+        .sheet(isPresented: $showsGroupAssign) {
+            RSSGroupAssignSheet(count: selection.count, groups: groups) { name, append in
+                showsGroupAssign = false
+                let sources = selectedSources
+                Task { await library.setGroup(name, sources: sources, append: append) }
+            }
+        }
+        .fileExporter(
+            isPresented: $showsExport,
+            document: RSSExportDocument(sources: selectedSources),
+            contentType: .json,
+            defaultFilename: "subscriptions"
+        ) { result in
+            if case .failure(let error) = result { library.errorMessage = error.localizedDescription }
+        }
+        .alert("订阅操作失败", isPresented: Binding(
+            get: { library.errorMessage != nil },
+            set: { if !$0 { library.errorMessage = nil } }
+        )) {
+            Button("好", role: .cancel) { library.errorMessage = nil }
+        } message: {
+            Text(library.errorMessage ?? "")
+        }
+        .confirmationDialog("删除订阅", isPresented: Binding(
+            get: { pendingDelete != nil },
+            set: { if !$0 { pendingDelete = nil } }
+        ), presenting: pendingDelete) { source in
+            Button("删除「\(source.sourceName)」", role: .destructive) {
+                Task { await library.remove(source) }
+                pendingDelete = nil
+            }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        } message: { _ in
+            Text("该订阅及其排序设置将被移除，无法撤销。")
+        }
+        .confirmationDialog("删除所选订阅？", isPresented: $confirmsBatchDelete, titleVisibility: .visible) {
+            Button("删除 \(selection.count) 个订阅", role: .destructive) { batchDelete() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("删除后无法恢复。")
+        }
+    }
+
+    private var groupFilterRow: some View {
+        Section {
+            Menu {
+                Button("全部分组") { selectedGroup = nil }
+                ForEach(groups, id: \.self) { group in
+                    Button(group) { selectedGroup = group }
+                }
+            } label: {
+                HStack {
+                    Label("分组筛选", systemImage: "line.3.horizontal.decrease.circle")
+                    Spacer()
+                    Text(selectedGroup ?? "全部").foregroundStyle(.secondary)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func managementRow(_ source: RssSource) -> some View {
+        let current = library.sources.first(where: { $0.sourceUrl == source.sourceUrl }) ?? source
+        if isSelecting {
+            Button { toggle(current) } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: selection.contains(current.sourceUrl) ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(selection.contains(current.sourceUrl) ? ReadingTheme.accent : .secondary)
+                        .accessibilityHidden(true)
+                    rowContent(current)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("rss.manage.source." + current.sourceUrl)
+        } else {
+            HStack(spacing: 12) {
+                NavigationLink { RSSSourceEditorView(source: current) } label: { rowContent(current) }
+                Toggle("启用", isOn: enabledBinding(for: current))
+                    .labelsHidden()
+            }
+            .swipeActions {
+                Button("删除", role: .destructive) { pendingDelete = current }
+            }
+            .contextMenu {
+                Button("置顶", systemImage: "arrow.up.to.line") {
+                    Task { await library.moveToTop(current) }
+                }
+                NavigationLink { RSSSourceEditorView(source: current) } label: {
+                    Label("编辑", systemImage: "pencil")
+                }
+                Button("删除", systemImage: "trash", role: .destructive) { pendingDelete = current }
+            }
+        }
+    }
+
+    private func rowContent(_ source: RssSource) -> some View {
+        HStack(spacing: 10) {
+            RSSSourceIconView(source: source, size: 34)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(source.sourceName)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(ReadingTheme.ink)
+                    .lineLimit(1)
+                Text(source.groups.isEmpty ? "未分组" : source.groups.joined(separator: " / "))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Text(source.sourceUrl)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if !source.enabled {
+                Text("停用").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(source.sourceName)
+    }
+
+    private func enabledBinding(for source: RssSource) -> Binding<Bool> {
+        Binding(
+            get: { library.sources.first(where: { $0.sourceUrl == source.sourceUrl })?.enabled ?? source.enabled },
+            set: { value in Task { await library.setEnabled(value, source: source) } }
+        )
+    }
+
+    private var batchBar: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Text("已选择 \(selection.count) 项").font(.subheadline.weight(.medium))
+                Spacer()
+                Button(selection.count == library.sources.count ? "取消全选" : "全选") { toggleSelectAll() }
+                    .font(.subheadline)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button("启用") { applyEnabled(true) }
+                    Button("停用") { applyEnabled(false) }
+                    Button("分组") { showsGroupAssign = true }
+                    Button("导出") { showsExport = true }
+                    Button("删除", role: .destructive) { confirmsBatchDelete = true }
+                }
+                .buttonStyle(.bordered)
+                .disabled(selection.isEmpty)
+            }
+        }
+        .padding(12)
+        .background(.regularMaterial)
+    }
+
+    private func toggle(_ source: RssSource) {
+        if selection.contains(source.sourceUrl) {
+            selection.remove(source.sourceUrl)
+        } else {
+            selection.insert(source.sourceUrl)
+        }
+    }
+
+    private func toggleSelectAll() {
+        if selection.count == library.sources.count {
+            selection.removeAll()
+        } else {
+            selection = Set(library.sources.map(\.sourceUrl))
+        }
+    }
+
+    private func applyEnabled(_ enabled: Bool) {
+        let sources = selectedSources
+        Task { await library.setEnabled(enabled, sources: sources) }
+    }
+
+    private func deleteAt(_ offsets: IndexSet) {
+        if let first = offsets.first, filteredSources.indices.contains(first) {
+            pendingDelete = filteredSources[first]
+        }
+    }
+
+    private func move(from source: IndexSet, to destination: Int) {
+        guard searchText.isEmpty, selectedGroup == nil else { return }
+        Task { await library.moveSources(from: source, to: destination) }
+    }
+
+    private func batchDelete() {
+        let sources = selectedSources
+        selection.removeAll()
+        isSelecting = false
+        Task { await library.remove(sources: sources) }
+    }
+}
+
+private struct RSSGroupAssignSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let count: Int
+    let groups: [String]
+    let onApply: (String, Bool) -> Void
+    @State private var name = ""
+    @State private var append = true
+
+    var body: some View {
+        ReadingNavigationStack {
+            Form {
+                Section("已选择 \(count) 个订阅") {
+                    TextField("分组名称（多个用逗号分隔）", text: $name)
+                    Toggle("附加到原分组", isOn: $append)
+                }
+                if !groups.isEmpty {
+                    Section("已有分组") {
+                        ForEach(groups, id: \.self) { group in
+                            Button { name = group } label: {
+                                HStack {
+                                    Label(group, systemImage: "folder")
+                                    Spacer()
+                                    if name == group {
+                                        Image(systemName: "checkmark").foregroundStyle(ReadingTheme.accent)
+                                    }
+                                }
+                            }
+                            .foregroundStyle(ReadingTheme.ink)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("批量分组")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("应用") {
+                        onApply(trimmedName, append)
+                        dismiss()
+                    }
+                    .disabled(trimmedName.isEmpty || count == 0)
+                }
+            }
+        }
+    }
+
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+private struct RSSSubscriptionGroupManagerView: View {
+    @EnvironmentObject private var library: RSSLibraryModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var renaming: String?
+    @State private var renamedValue = ""
+    @State private var pendingDelete: String?
+
+    private var groups: [String] {
+        var seen = Set<String>()
+        return library.sources.flatMap(\.groups).filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    private func sources(in group: String) -> [RssSource] {
+        library.sources.filter { $0.groups.contains(group) }
+    }
+
+    var body: some View {
+        ReadingNavigationStack {
+            List {
+                Section {
+                    if groups.isEmpty {
+                        Text("还没有分组。可在订阅编辑页填写分组。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(groups, id: \.self) { group in
+                        HStack {
+                            Label(group, systemImage: "folder.fill")
+                            Spacer()
+                            Text("\(sources(in: group).count) 个订阅")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Menu {
+                                Button("重命名", systemImage: "pencil") {
+                                    renaming = group
+                                    renamedValue = group
+                                }
+                                Button("删除分组", systemImage: "trash", role: .destructive) {
+                                    pendingDelete = group
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("\(group)分组操作")
+                        }
+                    }
+                } header: {
+                    Text("订阅分组")
+                } footer: {
+                    Text("删除分组只会移除订阅上的分组标记，不会删除订阅。")
+                }
+            }
+            .navigationTitle("分组管理")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+            }
+            .alert("重命名分组", isPresented: Binding(
+                get: { renaming != nil },
+                set: { if !$0 { renaming = nil } }
+            )) {
+                TextField("分组名称", text: $renamedValue)
+                Button("取消", role: .cancel) { renaming = nil }
+                Button("保存") {
+                    if let old = renaming { rename(old, to: renamedValue) }
+                    renaming = nil
+                }
+            }
+            .confirmationDialog("删除分组", isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }
+            ), presenting: pendingDelete) { group in
+                Button("删除「\(group)」", role: .destructive) {
+                    deleteGroup(group)
+                    pendingDelete = nil
+                }
+                Button("取消", role: .cancel) { pendingDelete = nil }
+            } message: { group in
+                Text("将从订阅中移除「\(group)」分组标记，不会删除订阅。")
+            }
+        }
+    }
+
+    private func rename(_ old: String, to raw: String) {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, value != old else { return }
+        let affected = sources(in: old)
+        Task {
+            for source in affected {
+                var updated = source.groups.map { $0 == old ? value : $0 }
+                var seen = Set<String>()
+                updated = updated.filter { seen.insert($0).inserted }
+                await library.setGroup(updated.joined(separator: ","), sources: [source], append: false)
+            }
+        }
+    }
+
+    private func deleteGroup(_ group: String) {
+        let affected = sources(in: group)
+        Task {
+            for source in affected {
+                let remaining = source.groups.filter { $0 != group }
+                await library.setGroup(remaining.joined(separator: ","), sources: [source], append: false)
+            }
+        }
+    }
+}
+
+struct RSSImportConfirmationView: View {
+    @EnvironmentObject private var library: RSSLibraryModel
+    let preview: RSSSourceImportPreview
+    @State private var selectedURLs = Set<String>()
+    @State private var defaultSelectedURLs = Set<String>()
+    @State private var didApplyDefaultSelection = false
+    @State private var options = RSSSourceImportOptions()
+    @State private var isSubmitting = false
+    @State private var errorText: String?
+
+    init(preview: RSSSourceImportPreview) {
+        self.preview = preview
+    }
+
+    private var existingGroupNames: [String] {
+        var seen = Set<String>()
+        return library.sources.flatMap(\.groups).filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    private var existingURLs: Set<String> {
+        Set(library.sources.map(\.sourceUrl))
+    }
+
+    private func applyDefaultSelectionIfNeeded() {
+        guard !didApplyDefaultSelection else { return }
+        didApplyDefaultSelection = true
+        let flags = RSSSourceImporter().defaultSelection(incoming: preview.sources, existing: library.sources)
+        let defaults = zip(preview.sources, flags).compactMap { source, selected in
+            selected ? source.sourceUrl : nil
+        }
+        defaultSelectedURLs = Set(defaults)
+        selectedURLs = Set(defaults)
+    }
+
+    var body: some View {
+        ReadingNavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 18) {
+                        Button("全选") {
+                            selectedURLs = Set(preview.sources.map(\.sourceUrl))
+                        }
+                        .accessibilityIdentifier("rss.import.selectAll")
+                        Button("不选") {
+                            selectedURLs.removeAll()
+                        }
+                        .accessibilityIdentifier("rss.import.selectNone")
+                    }
+                    .buttonStyle(.borderless)
+                    ForEach(preview.sources) { source in
+                        previewRow(source)
+                    }
+                } header: {
+                    Text("\(selectedURLs.count) / \(preview.sources.count) 个订阅源")
+                } footer: {
+                    Text("未勾选的订阅不会导入。相同地址的订阅源会根据下方设置更新。")
+                }
+
+                Section("导入设置") {
+                    Toggle("保留源名称", isOn: $options.keepName)
+                    Toggle("保留分组", isOn: $options.keepGroup)
+                    Toggle("保留启用状态", isOn: $options.keepEnabled)
+                    TextField("追加分组", text: $options.group)
+                    Toggle("附加到已有分组", isOn: $options.appendGroup)
+                        .disabled(trimmedGroup.isEmpty)
+                    if !trimmedGroup.isEmpty && !existingGroupNames.isEmpty {
+                        Text("已有分组：\(existingGroupNames.joined(separator: "、"))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .onAppear { applyDefaultSelectionIfNeeded() }
+            .navigationTitle("导入订阅")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") {
+                        library.pendingImport = nil
+                    }
+                    .accessibilityIdentifier("rss.import.cancel")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if isSubmitting {
+                        ProgressView()
+                    } else {
+                        Button("导入") {
+                            Task { await confirm() }
+                        }
+                        .disabled(selectedURLs.isEmpty)
+                        .accessibilityIdentifier("rss.import.confirm")
+                    }
+                }
+            }
+            .alert("导入失败", isPresented: Binding(
+                get: { errorText != nil },
+                set: { if !$0 { errorText = nil } }
+            )) {
+                Button("好", role: .cancel) { errorText = nil }
+            } message: {
+                Text(errorText ?? "")
+            }
+        }
+    }
+
+    private var trimmedGroup: String {
+        options.group.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func previewRow(_ source: RssSource) -> some View {
+        Button { toggle(source) } label: {
+            HStack(spacing: 10) {
+                RSSSourceIconView(source: source, size: 30)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(source.sourceName)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(ReadingTheme.ink)
+                        .lineLimit(2)
+                    Text(source.groups.isEmpty ? "未分组" : source.groups.joined(separator: " / "))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Text(source.sourceUrl)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Text(rowStatus(source))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(rowStatusColor(source))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(rowStatusColor(source).opacity(0.12), in: Capsule())
+                Image(systemName: selectedURLs.contains(source.sourceUrl) ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(selectedURLs.contains(source.sourceUrl) ? ReadingTheme.accent : .secondary)
+                    .accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("rss.import.preview." + source.sourceUrl)
+    }
+
+    private func rowStatus(_ source: RssSource) -> String {
+        if !existingURLs.contains(source.sourceUrl) { return "新建" }
+        return defaultSelectedURLs.contains(source.sourceUrl) ? "更新" : "已存在"
+    }
+
+    private func rowStatusColor(_ source: RssSource) -> Color {
+        switch rowStatus(source) {
+        case "新建": return ReadingTheme.accent
+        case "更新": return .orange
+        default: return .secondary
+        }
+    }
+    private func toggle(_ source: RssSource) {
+        if selectedURLs.contains(source.sourceUrl) {
+            selectedURLs.remove(source.sourceUrl)
+        } else {
+            selectedURLs.insert(source.sourceUrl)
+        }
+    }
+
+    @MainActor
+    private func confirm() async {
+        guard !isSubmitting else { return }
+        isSubmitting = true
+        defer { isSubmitting = false }
+        let imported = await library.confirmImport(selectedURLs: selectedURLs, options: options)
+        if !imported {
+            errorText = library.errorMessage ?? "导入失败，请检查订阅内容后重试。"
+        }
+    }
 }

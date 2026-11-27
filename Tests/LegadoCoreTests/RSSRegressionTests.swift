@@ -3,6 +3,23 @@ import Testing
 @testable import LegadoCore
 
 struct RSSRegressionTests {
+    @Test func singleURLSourceResolvesRulesAndRetainsItsWebsiteFallback() async throws {
+        var source = RssSource(sourceUrl: "https://example.test/library/", sourceName: "订阅")
+        source.singleUrl = true
+        let resolver = RSSSingleURLResolver()
+        #expect(try await resolver.resolve(source) == "https://example.test/library/")
+        source.sortUrl = "目录::../books"
+        #expect(try await resolver.resolve(source) == "https://example.test/books")
+        source.sortUrl = "@js:'网站::https://other.test/catalog'"
+        #expect(try await resolver.resolve(source) == "https://other.test/catalog")
+        source.sortUrl = "<js>'app://catalog'</js>"
+        #expect(try await resolver.resolve(source) == "app://catalog")
+        source.sortUrl = "@js:throw new Error('地址解析失败')"
+        await #expect(throws: RuleEngineError.self) { try await resolver.resolve(source) }
+        source.sortUrl = "javascript:alert(1)"
+        await #expect(throws: RuleEngineError.self) { try await resolver.resolve(source) }
+    }
+
     @Test func contentRulesReceiveVariablesProducedByTheArticleRequest() async throws {
         let source = RssSource(sourceUrl: "https://request-variables.test", sourceName: "请求变量")
         var article = RssArticle(

@@ -1,5 +1,28 @@
 import Foundation
 
+public enum RuleImportDocumentKind: String, Sendable {
+    case bookSource, rssSource, replaceRule
+
+    public static func detect(_ data: Data) throws -> Self {
+        let document = try JSONValue.decode(data: data)
+        let entries: [JSONValue]
+        if case .array(let values) = document { entries = values } else { entries = [document] }
+        guard !entries.isEmpty else { throw BookSourceImportError.invalidDocument("导入内容为空") }
+        var kind: Self?
+        for entry in entries {
+            guard case .object = entry else { throw BookSourceImportError.invalidDocument("导入内容必须是配置对象") }
+            let candidate: Self
+            if entry["bookSourceUrl"] != nil || entry["bookSourceName"] != nil { candidate = .bookSource }
+            else if entry["sourceUrl"] != nil { candidate = .rssSource }
+            else if entry["pattern"] != nil && entry["replacement"] != nil { candidate = .replaceRule }
+            else { throw BookSourceImportError.invalidDocument("无法识别配置类型，请选择书源、订阅源或净化规则 JSON") }
+            guard kind == nil || kind == candidate else { throw BookSourceImportError.invalidDocument("请分开导入不同类型的配置") }
+            kind = candidate
+        }
+        return kind!
+    }
+}
+
 public enum RuleImportInput: Sendable, Equatable {
     case json(String)
     case remote(URL, withoutUserAgent: Bool)
@@ -18,7 +41,13 @@ public enum RuleImportInput: Sendable, Equatable {
             guard isDeepLink(url, for: kind),
                   let src = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "src" })?.value,
                   !["legado", "yuedu"].contains(URL(string: src.trimmingCharacters(in: .whitespacesAndNewlines))?.scheme?.lowercased() ?? "") else {
-                throw BookSourceImportError.invalidDocument("二维码或深链类型不匹配，需要 \(kind)")
+                let name: String
+                switch kind.lowercased() {
+                case "rsssource": name = "订阅源"
+                case "replacerule": name = "净化规则"
+                default: name = "书源"
+                }
+                throw BookSourceImportError.invalidDocument("二维码或深链类型不匹配，需要\(name)")
             }
             return try parse(src, kind: kind)
         }
@@ -47,6 +76,7 @@ public enum RuleImportInput: Sendable, Equatable {
         switch kind {
         case "booksource": return host == "booksource"
         case "replacerule": return host == "replace"
+        case "rsssource": return host == "rsssource"
         default: return false
         }
     }

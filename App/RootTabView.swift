@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct RootTabView: View {
     @EnvironmentObject private var sourceLibrary: SourceLibraryModel
+    @EnvironmentObject private var rssLibrary: RSSLibraryModel
     private enum Tab: Hashable { case bookshelf, explore, rss, statistics, my }
     @State private var selection: Tab
     @State private var showsDemoReader = false
@@ -119,6 +120,10 @@ struct RootTabView: View {
             SourceImportReviewView(pending: pending)
                 .environmentObject(sourceLibrary)
                 .onAppear { sourceImportIsPresented = true }
+        }
+        .sheet(item: $rssLibrary.pendingImport) { preview in
+            RSSImportConfirmationView(preview: preview)
+                .environmentObject(rssLibrary)
         }
         .onChange(of: sourceLibrary.notice?.id) { _ in
             if !sourceImportIsPresented { displayedSourceNotice = sourceLibrary.notice }

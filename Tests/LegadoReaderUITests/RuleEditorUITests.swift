@@ -188,21 +188,25 @@ final class RuleEditorUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-uiDemo", "-uiDemoTab", "rss", "-themeMode", "1"]
         app.launch()
-        XCTAssertTrue(app.navigationBars["RSS"].waitForExistence(timeout: 20))
+        XCTAssertTrue(app.navigationBars["订阅"].waitForExistence(timeout: 20))
         // Replace an existing source in this launch, so a cached navigation
         // destination cannot silently keep using the previous content rules.
         for url in [fixture + "?legacy=1", fixture] {
-            app.buttons["RSS操作"].tap()
+            app.buttons["rss.menu.actions"].tap()
             app.buttons["URL或粘贴JSON"].tap()
             let editor = app.textViews.firstMatch
             XCTAssertTrue(editor.waitForExistence(timeout: 5))
             editor.tap()
             editor.typeText(url)
-            app.navigationBars["导入RSS源"].buttons["导入"].tap()
-            let dismissed = expectation(for: NSPredicate { _, _ in !app.navigationBars["导入RSS源"].exists }, evaluatedWith: nil)
+            app.buttons["rss.import.entry.confirm"].tap()
+            XCTAssertTrue(app.navigationBars["导入订阅"].waitForExistence(timeout: 10))
+            app.buttons["rss.import.selectAll"].tap()
+            app.buttons["rss.import.confirm"].tap()
+            let dismissed = expectation(for: NSPredicate { _, _ in !app.navigationBars["导入订阅"].exists }, evaluatedWith: nil)
             wait(for: [dismissed], timeout: 10)
         }
-        let source = app.staticTexts["RSS 全流程测试"]
+        let origin = URL(string: fixture)!.deletingLastPathComponent().absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let source = app.buttons["rss.source." + origin]
         XCTAssertTrue(source.waitForExistence(timeout: 10))
         source.tap()
         XCTAssertTrue(app.staticTexts["首页文章"].waitForExistence(timeout: 10))
@@ -233,16 +237,48 @@ final class RuleEditorUITests: XCTestCase {
             format: "label IN %@", ["Cancel", "取消", "Close", "关闭"]
         )).firstMatch
         if cancelSearch.exists { cancelSearch.tap() }
-        app.navigationBars["RSS 全流程测试"].buttons["RSS"].tap()
-        XCTAssertTrue(app.navigationBars["RSS"].waitForExistence(timeout: 5))
-        app.segmentedControls.buttons["收藏"].tap()
+        app.navigationBars["RSS 全流程测试"].buttons["订阅"].tap()
+        XCTAssertTrue(app.navigationBars["订阅"].waitForExistence(timeout: 5))
+        app.buttons["rss.action.favorites"].tap()
         XCTAssertTrue(result.waitForExistence(timeout: 5))
-        attach(app, name: "RSS search article saved to favorites")
+        attach(app, name: "Subscription search article saved to favorites")
         app.terminate()
         app.launch()
-        XCTAssertTrue(app.staticTexts["RSS 全流程测试"].waitForExistence(timeout: 10))
-        app.segmentedControls.buttons["收藏"].tap()
+        XCTAssertTrue(source.waitForExistence(timeout: 10))
+        app.buttons["rss.action.favorites"].tap()
         XCTAssertTrue(result.waitForExistence(timeout: 5))
+    }
+
+    func testSubscriptionWebsiteRoutesTypedOneClickImports() throws {
+        guard let fixture = ProcessInfo.processInfo.environment["LEGADO_RSS_UI_FIXTURE_URL"],
+              let base = URL(string: fixture)?.deletingLastPathComponent() else {
+            throw XCTSkip("Use LegadoRSSFlowUITests with the local RSS fixture")
+        }
+        continueAfterFailure = false
+        var deepLink = URLComponents(string: "legado://import/auto")!
+        deepLink.queryItems = [.init(name: "src", value: base.appendingPathComponent("portal-source.json").absoluteString)]
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoTab", "rss", "-themeMode", "1", "-uiAutomationImportURL", deepLink.string!]
+        app.launch()
+        XCTAssertTrue(app.navigationBars["导入订阅"].waitForExistence(timeout: 20))
+        app.buttons["rss.import.selectAll"].tap()
+        app.buttons["rss.import.confirm"].tap()
+        let origin = base.appendingPathComponent("portal").absoluteString
+        let source = app.buttons["rss.source." + origin]
+        XCTAssertTrue(source.waitForExistence(timeout: 10))
+        source.tap()
+        let link = app.webViews.links["导入网页订阅源"]
+        XCTAssertTrue(link.waitForExistence(timeout: 15))
+        link.tap()
+        XCTAssertTrue(app.navigationBars["导入订阅"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["网页导入订阅测试"].exists)
+        app.buttons["rss.import.cancel"].tap()
+        let bookLink = app.webViews.buttons["导入网页小说书源"]
+        XCTAssertTrue(bookLink.waitForExistence(timeout: 5))
+        bookLink.tap()
+        XCTAssertTrue(app.navigationBars["书源导入预检"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["网页导入小说测试"].exists)
+        attach(app, name: "Website opens the matching configuration import review")
     }
 
     func testBookshelfFilePickerImportsTXTAndEPUBAndDisablesJSON() throws {
