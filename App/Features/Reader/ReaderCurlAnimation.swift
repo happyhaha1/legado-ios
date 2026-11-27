@@ -596,6 +596,29 @@ private enum ReaderCurlGPU {
     }
 }
 
+/// Keys the atlases one turn draws from, so the next turn over the same pages
+/// reuses them instead of uploading both whole-page textures again.
+struct ReaderCurlPageKey: Hashable {
+    let chapter: Int
+    let lead: Int
+    let forward: Bool
+}
+
+@MainActor
+private enum ReaderCurlSceneCache {
+    private static var entry: (key: ReaderCurlPageKey, scene: ReaderCurlScene)?
+
+    static func take(_ key: ReaderCurlPageKey) -> ReaderCurlScene? {
+        guard let entry, entry.key == key else { return nil }
+        return entry.scene
+    }
+
+    static func put(_ key: ReaderCurlPageKey, _ scene: ReaderCurlScene) {
+        entry = (key, scene)
+    }
+
+    static func clear() { entry = nil }
+}
 // MARK: - One turn
 
 /// A turn the reader drives by hand, and the one a tap runs on: the overlay goes up at once with
@@ -645,7 +668,8 @@ final class ReaderCurlTurn {
     /// positive. The geometry itself comes from the surface, because the amount tracked is already
     /// normalised: 0 with the leaf on its page, 1 with it landed.
     static func begin(in surface: UIView, from: UIImage, to: UIImage, spreadGap: CGFloat?,
-                      forward: Bool, paper: UIColor, depth: CGFloat) -> ReaderCurlTurn? {
+                      forward: Bool, paper: UIColor, depth: CGFloat,
+                      key: ReaderCurlPageKey? = nil) -> ReaderCurlTurn? {
         let bounds = CGRect(origin: .zero, size: surface.bounds.size)
         guard depth > 0, depth.isFinite, bounds.width >= 2, bounds.height >= 2, !surface.isHidden,
               !UIAccessibility.isReduceMotionEnabled, let renderer = ReaderCurlGPU.shared() else {
@@ -656,15 +680,25 @@ final class ReaderCurlTurn {
             older.stopImmediately()
         }
         let layout = ReaderCurlLayout(bounds: bounds, spreadGap: spreadGap, forward: forward)
-        guard let scene = ReaderCurlScene.make(layout: layout, from: from, to: to, forward: forward,
-                                               paper: paper, grab: 0.65,
-                                               scale: surface.traitCollection.displayScale,
-                                               renderer: renderer) else { return nil }
+        let scene: ReaderCurlScene
+        if let key, let cached = ReaderCurlSceneCache.take(key) {
+            scene = cached
+        } else {
+            guard let made = ReaderCurlScene.make(layout: layout, from: from, to: to,
+                                                  forward: forward, paper: paper, grab: 0.65,
+                                                  scale: surface.traitCollection.displayScale,
+                                                  renderer: renderer) else { return nil }
+            scene = made
+            if let key { ReaderCurlSceneCache.put(key, scene) }
+        }
         let turn = ReaderCurlTurn(surface: surface, renderer: renderer, scene: scene, from: from,
                                   paper: paper)
         turn.show()
         return turn
     }
+
+    /// Drops the retained atlases and the once-a-page settings that no longer apply.
+    static func clearCache() { ReaderCurlSceneCache.clear() }
 
     /// The row of the leaf the turn is held by, before a finger has moved it: the tap turn keeps
     /// the row its caller asked for.
@@ -832,3 +866,4 @@ private enum ReaderCurlFallback {
         })
     }
 }
+

@@ -140,9 +140,9 @@ struct ReaderCurlSpring: Equatable, Sendable {
     var velocity: Double
     var target: Double
     /// Stiffness; the spring settles in roughly 7.6 / omega seconds.
-    var omega: Double = 18
+    var omega: Double = 24
 
-    init(value: Double = 0, velocity: Double = 0, target: Double = 1, omega: Double = 18) {
+    init(value: Double = 0, velocity: Double = 0, target: Double = 1, omega: Double = 24) {
         self.value = value
         self.velocity = velocity
         self.target = target
@@ -158,8 +158,9 @@ struct ReaderCurlSpring: Equatable, Sendable {
         velocity = (velocity - omega * k * dt) * decay
     }
 
-    /// Within half a point of the edge's travel, so the uncovering is invisible.
-    var isSettled: Bool { abs(value - target) < 0.0005 && abs(velocity) < 0.01 }
+    /// Under two thousandths of the travel — a couple of points on a page — so the
+    /// uncovering has finished by the time it is invisible.
+    var isSettled: Bool { abs(value - target) < 0.0015 && abs(velocity) < 0.02 }
 }
 
 // MARK: - The finger
