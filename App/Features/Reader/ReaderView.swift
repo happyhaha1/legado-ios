@@ -55,6 +55,7 @@ struct ReaderView: View {
     @State private var isWaitingForNextChapter = false
     @State private var isWaitingForPreviousChapter = false
     @State private var pendingChapterTurn = 0
+    @State private var pageTurnSurface = ReaderPageTurnSurface()
     @State private var httpTTSEngines: [HttpTTS] = []
     @State private var resumesSpeechAfterChapterLoad = false
     @State private var speechTimerTask: Task<Void, Never>?
@@ -571,21 +572,24 @@ struct ReaderView: View {
             .foregroundStyle(foregroundColor)
             .background(backgroundColor.ignoresSafeArea())
         } else {
-            VStack(spacing: 0) {
-                if let duoLayout {
-                    duoReaderHeader(duoLayout)
-                } else if headerVisible {
-                    readerTipBar(isHeader: true)
+            ReaderPageTurnContainer(surface: pageTurnSurface) {
+                VStack(spacing: 0) {
+                    if let duoLayout {
+                        duoReaderHeader(duoLayout)
+                    } else if headerVisible {
+                        readerTipBar(isHeader: true)
+                    }
+                    readerSurface(spreadGap: duoLayout?.spreadGap)
+                        .transaction { $0.animation = nil }
+                        .allowsHitTesting(!waitingForChapter)
+                        .accessibilityHidden(waitingForChapter)
+                    if let duoLayout {
+                        duoReaderFooter(duoLayout)
+                    } else {
+                        readerFooter(spreadGap: nil)
+                    }
                 }
-                readerSurface(spreadGap: duoLayout?.spreadGap)
-                    .transaction { $0.animation = nil }
-                    .allowsHitTesting(!waitingForChapter)
-                    .accessibilityHidden(waitingForChapter)
-                if let duoLayout {
-                    duoReaderFooter(duoLayout)
-                } else {
-                    readerFooter(spreadGap: nil)
-                }
+                .background(activeBackgroundImage == nil ? backgroundColor : .clear)
             }
             .frame(maxWidth: duoLayout == nil ? readingColumnMaxWidth : .infinity)
             .frame(maxWidth: .infinity)
@@ -930,6 +934,7 @@ struct ReaderView: View {
             onChapterTurnConsumed: { pendingChapterTurn = 0 }
         )
         configuration.spreadGap = spreadGap
+        configuration.pageTurnSurface = pageTurnSurface
         return configuration
     }
 

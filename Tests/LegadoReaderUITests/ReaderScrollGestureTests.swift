@@ -510,7 +510,7 @@ final class ReaderScrollGestureTests: XCTestCase {
                                "-tipHeaderLeft", "2", "-tipHeaderMiddle", "0", "-tipHeaderRight", "3"]
         app.launch()
         let reader = app.textViews["reader.text"]
-        XCTAssertTrue(reader.waitForExistence(timeout: 20))
+        XCTAssertTrue(reader.waitForExistence(timeout: 20), app.debugDescription)
         let frame = app.frame
         guard (465...467).contains(min(frame.width, frame.height)) ||
                 (668...670).contains(min(frame.width, frame.height)) else { throw XCTSkip("Run on iPhone Duo") }
@@ -560,10 +560,12 @@ final class ReaderScrollGestureTests: XCTestCase {
             XCTAssertEqual(rightHeading.label, chapterTitle)
         }
 
-        func tapMenu(inSpread: Bool) {
-            reader.coordinate(withNormalizedOffset: CGVector(dx: inSpread ? 0.25 : 0.5, dy: 0.5)).tap()
+        func tapMenu() {
+            // The whole unfolded display's centre must open controls, including
+            // after a page turn; a per-column centre would miss the hinge bug.
+            reader.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         }
-        tapMenu(inSpread: spread)
+        tapMenu()
         XCTAssertTrue(app.buttons["reader.back"].waitForExistence(timeout: 5))
         let slider = app.sliders["reader.chapterSlider"]
         XCTAssertTrue(slider.isHittable)
@@ -578,7 +580,7 @@ final class ReaderScrollGestureTests: XCTestCase {
         XCTAssertEqual(reader.frame, initial)
         XCTAssertEqual(heading.label, title)
         attachScreenshot(app)
-        tapMenu(inSpread: spread)
+        tapMenu()
         let menuDismissed = NSPredicate(format: "exists == false")
         expectation(for: menuDismissed, evaluatedWith: app.buttons["reader.back"])
         waitForExpectations(timeout: 5)
@@ -588,7 +590,7 @@ final class ReaderScrollGestureTests: XCTestCase {
         XCTAssertEqual(rightHeading.exists, spread)
         if spread {
             XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "3/[0-9]+")).firstMatch.exists)
-            tapMenu(inSpread: true)
+            tapMenu()
             func selectLayout(_ title: String) {
                 let appearance = app.buttons["外观"]
                 if !appearance.isHittable { app.openReadingOverflow() }
@@ -607,7 +609,7 @@ final class ReaderScrollGestureTests: XCTestCase {
             XCTAssertEqual(heading.label, chapterTitle)
             XCTAssertGreaterThan(reader.frame.height, min(frame.height, frame.width) - 80)
 
-            tapMenu(inSpread: false)
+            tapMenu()
             selectLayout("自动")
             XCTAssertTrue(rightHeading.waitForExistence(timeout: 5))
         }

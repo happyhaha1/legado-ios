@@ -82,6 +82,53 @@ enum ReaderPageTurnAnimation: Equatable {
     }
 }
 
+/// The book page owns its running head, text and folio. System controls stay
+/// outside this host, so a turn never animates the navigation bar or menu.
+@MainActor final class ReaderPageTurnSurface {
+    weak var view: UIView?
+}
+
+struct ReaderPageTurnContainer<Content: View>: UIViewControllerRepresentable {
+    @Environment(\.self) private var environment
+    let surface: ReaderPageTurnSurface
+    let content: Content
+
+    init(surface: ReaderPageTurnSurface, @ViewBuilder content: () -> Content) {
+        self.surface = surface
+        self.content = content()
+    }
+
+    struct Page: View {
+        let content: Content
+        let environment: EnvironmentValues
+
+        var body: some View {
+            // Copy presentation values, not SwiftUI's private accessibility
+            // tree or navigation ownership into a second hosting controller.
+            content
+                .environment(\.colorScheme, environment.colorScheme)
+                .environment(\.dynamicTypeSize, environment.dynamicTypeSize)
+                .environment(\.layoutDirection, environment.layoutDirection)
+                .environment(\.locale, environment.locale)
+        }
+    }
+
+    func makeUIViewController(context: Context) -> UIHostingController<Page> {
+        let host = UIHostingController(rootView: Page(content: content, environment: environment))
+        host.view.backgroundColor = .clear
+        // The outer reader has already measured camera, hinge and system bars.
+        if #available(iOS 16.4, *) { host.safeAreaRegions = [] }
+        surface.view = host.view
+        return host
+    }
+
+    func updateUIViewController(_ host: UIHostingController<Page>, context: Context) {
+        surface.view = host.view
+        host.rootView = Page(content: content, environment: environment)
+    }
+}
+
+
 private final class ReaderLayoutTextView: UITextView {
     var onLayout: ((UITextView) -> Void)?
     var spreadGap: CGFloat?
@@ -249,6 +296,7 @@ struct ReaderTextView: UIViewRepresentable {
     /// direction synchronously inside `updateUIView` would mutate SwiftUI
     /// state during the view update.
     var onChapterTurnConsumed: () -> Void = {}
+    var pageTurnSurface: ReaderPageTurnSurface?
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -1221,24 +1269,10 @@ struct ReaderTextView: UIViewRepresentable {
             // into the 3×3 tap grid.
             let viewportX = point.x - view.bounds.minX
             let viewportY = point.y - view.bounds.minY
-            // A spread maps the grid onto the page under the finger, so the
-            // left column keeps its back/menu zones and the right its forward.
-            let column: Int
-            if isSpreadPaged {
-                let gap = max(parent.spreadGap ?? 0, 0)
-                let pageWidth = max((view.bounds.width - gap) / 2, 1)
-                let localX = viewportX >= pageWidth + gap
-                    ? viewportX - pageWidth - gap
-                    : min(viewportX, pageWidth)
-                column = min(max(Int(localX / max(pageWidth / 3, 1)), 0), 2)
-            } else {
-                column = min(max(Int(viewportX / max(view.bounds.width / 3, 1)), 0), 2)
-            }
-            let row = min(max(Int(viewportY / max(view.bounds.height / 3, 1)), 0), 2)
-            let index = row * 3 + column
-            let action = index == 4
-                ? 0
-                : (parent.clickActions.indices.contains(index) ? parent.clickActions[index] : 0)
+            let action = Self.tapAction(at: CGPoint(x: viewportX, y: viewportY),
+                                        viewport: view.bounds.size,
+                                        spreadGap: isSpreadPaged ? parent.spreadGap : nil,
+                                        clickActions: parent.clickActions)
 
             if parent.pageAnimation == 3, action == 1 || action == 2 {
                 return
@@ -1249,6 +1283,26 @@ struct ReaderTextView: UIViewRepresentable {
             case -1: break
             default: parent.onTapAction(action)
             }
+        }
+
+        static func tapAction(at point: CGPoint, viewport: CGSize, spreadGap: CGFloat?, clickActions: [Int]) -> Int {
+            guard viewport.width > 0, viewport.height > 0 else { return 0 }
+            let row = min(max(Int(point.y / (viewport.height / 3)), 0), 2)
+            let windowColumn = min(max(Int(point.x / (viewport.width / 3)), 0), 2)
+            // The unfolded screen's centre includes the gutter. Resolve it
+            // before mapping custom zones onto the page under the finger.
+            if row == 1, windowColumn == 1 { return 0 }
+            let column: Int
+            if let spreadGap {
+                let gap = max(spreadGap, 0)
+                let width = max((viewport.width - gap) / 2, 1)
+                let localX = point.x >= width + gap ? point.x - width - gap : min(point.x, width)
+                column = min(max(Int(localX / (width / 3)), 0), 2)
+            } else {
+                column = windowColumn
+            }
+            let index = row * 3 + column
+            return index == 4 ? 0 : (clickActions.indices.contains(index) ? clickActions[index] : 0)
         }
 
         @objc private func swiped(_ gesture: UISwipeGestureRecognizer) {
@@ -1299,6 +1353,7 @@ struct ReaderTextView: UIViewRepresentable {
         /// The only place that installs a page animation.
         func runTurn(_ style: ReaderPageTurnAnimation, in view: UITextView,
                      animation: @escaping () -> Void, completion: @escaping () -> Void) {
+            let surface = parent.pageTurnSurface?.view ?? view
             switch style {
             case .none:
                 animation()
@@ -1308,7 +1363,7 @@ struct ReaderTextView: UIViewRepresentable {
                 transition.duration = 0.3
                 transition.type = reversed ? .moveIn : .reveal
                 transition.subtype = reversed ? .fromLeft : .fromRight
-                view.layer.add(transition, forKey: "reader-cover")
+                surface.layer.add(transition, forKey: "reader-cover")
                 animation()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.31, execute: completion)
             case .push(let reversed):
@@ -1316,12 +1371,12 @@ struct ReaderTextView: UIViewRepresentable {
                 transition.duration = 0.3
                 transition.type = .push
                 transition.subtype = reversed ? .fromLeft : .fromRight
-                view.layer.add(transition, forKey: "reader-slide")
+                surface.layer.add(transition, forKey: "reader-slide")
                 animation()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.31, execute: completion)
             case .curl(let reversed):
                 UIView.transition(
-                    with: view,
+                    with: surface,
                     duration: 0.38,
                     options: reversed ? .transitionCurlDown : .transitionCurlUp,
                     animations: animation,

@@ -533,6 +533,65 @@ final class ReaderPagingGeometryTests: XCTestCase {
         XCTAssertEqual(view.contentOffset.y, pages[expectedLeading].offset, accuracy: 0.5)
     }
 
+    func testPageTurnIncludesTheRunningHeadAndFolio() async throws {
+        let surface = ReaderPageTurnSurface()
+        var reader = pagedReader(text: String(repeating: "完整书页的标题和页码与正文一起移动。\n", count: 160),
+                                 title: "第一章", animation: 1)
+        reader.pageTurnSurface = surface
+        let page = ReaderPageTurnContainer(surface: surface) {
+            VStack(spacing: 0) {
+                Text("固定布局的页眉").accessibilityIdentifier("page.heading")
+                reader
+                Text("1/10").accessibilityIdentifier("page.folio")
+            }
+        }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let host = UIHostingController(rootView: page)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let view = try XCTUnwrap(findTextView(host.view))
+        let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+        defer { coordinator.invalidate() }
+        let wholePage = try XCTUnwrap(surface.view)
+        XCTAssertTrue(view.isDescendant(of: wholePage))
+        XCTAssertGreaterThan(wholePage.bounds.height, view.bounds.height)
+        XCTAssertEqual(coordinator.parent.pageAnimation, 1)
+        XCTAssertTrue(coordinator.parent.pageTurnSurface?.view === wholePage)
+        XCTAssertEqual(view.contentOffset.y, 0, accuracy: 0.5)
+        coordinator.turnPage(1)
+        XCTAssertGreaterThan(view.contentOffset.y, 0)
+        // Core Animation stores CATransition under its reserved "transition"
+        // key, regardless of the caller's supplied key.
+        let transition = try XCTUnwrap(wholePage.layer.animation(forKey: kCATransition) as? CATransition)
+        XCTAssertEqual(transition.type, .push)
+        XCTAssertEqual(transition.subtype, .fromRight)
+        XCTAssertNil(view.layer.animation(forKey: kCATransition))
+        try await Task.sleep(nanoseconds: 350_000_000)
+    }
+
+    func testSpreadScreenCentreAlwaysOpensMenuWithoutChangingCustomOuterZones() {
+        let size = CGSize(width: 951, height: 619)
+        let actions = [3, 4, 5, 2, -1, 1, 6, 7, 8]
+        func action(_ x: CGFloat, _ y: CGFloat, gap: CGFloat? = 44) -> Int {
+            ReaderTextView.Coordinator.tapAction(at: CGPoint(x: x, y: y), viewport: size,
+                                                 spreadGap: gap, clickActions: actions)
+        }
+        // In a spread the fold used to be mapped to the left page's next-page
+        // zone. Its entire centre cell, and both per-page centres, open menus.
+        for x in [size.width / 3 + 1, size.width / 2, size.width * 2 / 3 - 1,
+                  size.width / 4, size.width * 3 / 4] {
+            XCTAssertEqual(action(x, size.height / 2), 0)
+        }
+        XCTAssertEqual(action(20, size.height / 2), 2)
+        XCTAssertEqual(action(size.width - 20, size.height / 2), 1)
+        XCTAssertEqual(action(20, 20), 3)
+        XCTAssertEqual(action(size.width - 20, 20), 5)
+        XCTAssertEqual(action(size.width / 2, size.height / 2, gap: nil), 0)
+    }
+
     private func pagedReader(text: String, title: String, animation: Int = 4,
                              requestedPosition: Int = 0, chapterGeneration: Int = 0,
                              spreadGap: CGFloat? = nil,
