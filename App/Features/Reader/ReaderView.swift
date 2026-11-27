@@ -935,6 +935,8 @@ struct ReaderView: View {
         )
         configuration.spreadGap = spreadGap
         configuration.pageTurnSurface = pageTurnSurface
+        configuration.pageBackgroundImage = activeBackgroundImage
+        configuration.pagePaperColor = UIColor(backgroundColor)
         return configuration
     }
 

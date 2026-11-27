@@ -113,18 +113,45 @@ struct ReaderPageTurnContainer<Content: View>: UIViewControllerRepresentable {
         }
     }
 
-    func makeUIViewController(context: Context) -> UIHostingController<Page> {
-        let host = UIHostingController(rootView: Page(content: content, environment: environment))
-        host.view.backgroundColor = .clear
-        // The outer reader has already measured camera, hinge and system bars.
-        if #available(iOS 16.4, *) { host.safeAreaRegions = [] }
-        surface.view = host.view
-        return host
+    final class Controller: UIViewController {
+        let host: UIHostingController<Page>
+
+        init(page: Page) {
+            host = UIHostingController(rootView: page)
+            super.init(nibName: nil, bundle: nil)
+            // The outer reader already accounts for camera, hinge and bars.
+            if #available(iOS 16.4, *) { host.safeAreaRegions = [] }
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("Use init(page:)") }
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .clear
+            host.view.backgroundColor = .clear
+            addChild(host)
+            host.view.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(host.view)
+            NSLayoutConstraint.activate([
+                host.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                host.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                host.view.topAnchor.constraint(equalTo: view.topAnchor),
+                host.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            ])
+            host.didMove(toParent: self)
+        }
     }
 
-    func updateUIViewController(_ host: UIHostingController<Page>, context: Context) {
-        surface.view = host.view
-        host.rootView = Page(content: content, environment: environment)
+    func makeUIViewController(context: Context) -> Controller {
+        let controller = Controller(page: Page(content: content, environment: environment))
+        surface.view = controller.view
+        return controller
+    }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        surface.view = controller.view
+        controller.host.rootView = Page(content: content, environment: environment)
     }
 }
 
@@ -297,6 +324,8 @@ struct ReaderTextView: UIViewRepresentable {
     /// state during the view update.
     var onChapterTurnConsumed: () -> Void = {}
     var pageTurnSurface: ReaderPageTurnSurface?
+    var pageBackgroundImage: UIImage?
+    var pagePaperColor: UIColor?
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -449,7 +478,7 @@ struct ReaderTextView: UIViewRepresentable {
                     isEInkMode: isEInkMode,
                     direction: chapterTurnDirection
                 )
-                context.coordinator.runTurn(style, in: view, animation: applyContent) {
+                context.coordinator.runTurn(style, in: view, chapterTurn: true, animation: applyContent) {
                     [weak coordinator = context.coordinator] in
                     coordinator?.isTurningPage = false
                     DispatchQueue.main.async { coordinator?.parent.onChapterTurnConsumed() }
@@ -540,6 +569,9 @@ struct ReaderTextView: UIViewRepresentable {
         var isApplyingContent = false
         fileprivate var isTurningPage = false
         private var isRenderingAutoPage = false
+        private var chapterCurlSnapshot: UIImage?
+        private var curlGrabY: CGFloat = 0.65
+        private weak var curlStagingCover: UIImageView?
         private var lastReportedPage: Int?
         private var autoPageProgress: CGFloat = 0
         private var eInkElapsed: CFTimeInterval = 0
@@ -665,6 +697,8 @@ struct ReaderTextView: UIViewRepresentable {
 
         func invalidate() {
             layoutGeneration &+= 1
+            chapterCurlSnapshot = nil
+            curlStagingCover?.removeFromSuperview()
             resetAutoPage()
             displayLink?.invalidate()
             displayLink = nil
@@ -1148,6 +1182,13 @@ struct ReaderTextView: UIViewRepresentable {
             }
         }
 
+        private func publishPageMetrics(in view: UITextView) {
+            guard view.bounds.width > 0, view.bounds.height > 0 else { return }
+            let metrics = pageMetrics(for: view)
+            if parent.currentPage != metrics.current { parent.currentPage = metrics.current }
+            if parent.totalPages != metrics.total { parent.totalPages = metrics.total }
+        }
+
         func reportPageRanges(in view: UITextView) {
             guard view.bounds.width > 0, view.bounds.height > 0 else { return }
             if parent.pageAnimation == 3 {
@@ -1269,6 +1310,7 @@ struct ReaderTextView: UIViewRepresentable {
             // into the 3×3 tap grid.
             let viewportX = point.x - view.bounds.minX
             let viewportY = point.y - view.bounds.minY
+            curlGrabY = min(max(viewportY / max(view.bounds.height, 1), 0), 1)
             let action = Self.tapAction(at: CGPoint(x: viewportX, y: viewportY),
                                         viewport: view.bounds.size,
                                         spreadGap: isSpreadPaged ? parent.spreadGap : nil,
@@ -1318,9 +1360,9 @@ struct ReaderTextView: UIViewRepresentable {
                 // the chapter boundary even when the last page is unpaired.
                 guard let next = nextSpreadOffset(in: view, direction: direction) else {
                     if direction > 0 {
-                        parent.onReachedEnd(contentCharacter(at: view.contentOffset, in: view))
+                        requestChapterTurn(1, in: view)
                     } else {
-                        parent.onReachedStart(contentCharacter(at: view.contentOffset, in: view))
+                        requestChapterTurn(-1, in: view)
                     }
                     return
                 }
@@ -1329,11 +1371,11 @@ struct ReaderTextView: UIViewRepresentable {
                 let (minimum, maximum) = scrollLimits(for: view)
                 target = nextPageOffset(in: view, direction: direction)
                 if direction < 0, view.contentOffset.y <= minimum + 0.5 {
-                    parent.onReachedStart(contentCharacter(at: view.contentOffset, in: view))
+                    requestChapterTurn(-1, in: view)
                     return
                 }
                 if direction > 0, view.contentOffset.y >= maximum - 0.5 {
-                    parent.onReachedEnd(contentCharacter(at: view.contentOffset, in: view))
+                    requestChapterTurn(1, in: view)
                     return
                 }
             }
@@ -1350,8 +1392,42 @@ struct ReaderTextView: UIViewRepresentable {
             }
         }
 
+        private func requestChapterTurn(_ direction: Int, in view: UITextView) {
+            if parent.pageAnimation == 2, !parent.isEInkMode, !UIAccessibility.isReduceMotionEnabled {
+                chapterCurlSnapshot = pageSnapshot(parent.pageTurnSurface?.view ?? view)
+            } else {
+                chapterCurlSnapshot = nil
+            }
+            let position = contentCharacter(at: view.contentOffset, in: view)
+            if direction > 0 { parent.onReachedEnd(position) }
+            else { parent.onReachedStart(position) }
+        }
+
+        private func pageSnapshot(_ surface: UIView) -> UIImage {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = surface.window?.screen.scale ?? surface.contentScaleFactor
+            format.opaque = true
+            return UIGraphicsImageRenderer(size: surface.bounds.size, format: format).image { context in
+                (parent.pagePaperColor ?? parent.backgroundColor).setFill()
+                context.fill(CGRect(origin: .zero, size: surface.bounds.size))
+                if let image = parent.pageBackgroundImage {
+                    // Match the outer full-window aspect-fill background,
+                    // without copying the independent system rail into paper.
+                    let canvas = surface.window?.bounds ?? CGRect(origin: .zero, size: surface.bounds.size)
+                    let crop = surface.window.map { surface.convert(surface.bounds, to: $0) } ?? surface.bounds
+                    let scale = max(canvas.width / image.size.width, canvas.height / image.size.height)
+                    let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+                    image.draw(in: CGRect(x: canvas.midX - size.width / 2 - crop.minX,
+                                          y: canvas.midY - size.height / 2 - crop.minY,
+                                          width: size.width, height: size.height))
+                }
+                surface.drawHierarchy(in: CGRect(origin: .zero, size: surface.bounds.size),
+                                      afterScreenUpdates: false)
+            }
+        }
+
         /// The only place that installs a page animation.
-        func runTurn(_ style: ReaderPageTurnAnimation, in view: UITextView,
+        func runTurn(_ style: ReaderPageTurnAnimation, in view: UITextView, chapterTurn: Bool = false,
                      animation: @escaping () -> Void, completion: @escaping () -> Void) {
             let surface = parent.pageTurnSurface?.view ?? view
             switch style {
@@ -1375,13 +1451,51 @@ struct ReaderTextView: UIViewRepresentable {
                 animation()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.31, execute: completion)
             case .curl(let reversed):
-                UIView.transition(
-                    with: surface,
-                    duration: 0.38,
-                    options: reversed ? .transitionCurlDown : .transitionCurlUp,
-                    animations: animation,
-                    completion: { _ in completion() }
-                )
+                guard !UIAccessibility.isReduceMotionEnabled else {
+                    chapterCurlSnapshot = nil
+                    animation()
+                    completion()
+                    return
+                }
+                let origin = chapterTurn ? (chapterCurlSnapshot ?? pageSnapshot(surface)) : pageSnapshot(surface)
+                chapterCurlSnapshot = nil
+                let cover = UIImageView(image: origin)
+                cover.frame = surface.bounds
+                cover.isUserInteractionEnabled = false
+                animation()
+                cover.frame = surface.bounds
+                surface.addSubview(cover)
+                curlStagingCover = cover
+                let generation = layoutGeneration
+                // Publish outside updateUIView, then let SwiftUI render the
+                // running head and folio before photographing the destination.
+                // The old page stays opaque during this one-frame handoff.
+                DispatchQueue.main.async { [weak self, weak surface, weak view] in
+                    guard let self, let surface, let view, self.layoutGeneration == generation else {
+                        cover.removeFromSuperview()
+                        completion()
+                        return
+                    }
+                    self.publishPageMetrics(in: view)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 60.0) { [weak self, weak surface] in
+                        guard let self, let surface, self.layoutGeneration == generation else {
+                            cover.removeFromSuperview()
+                            completion()
+                            return
+                        }
+                        surface.window?.layoutIfNeeded()
+                        surface.layoutIfNeeded()
+                        cover.isHidden = true
+                        let destination = self.pageSnapshot(surface)
+                        cover.isHidden = false
+                        ReaderCurlAnimation.animate(in: surface, from: origin, to: destination,
+                                                    spreadGap: self.parent.spreadGap,
+                                                    forward: !reversed, paper: self.parent.pagePaperColor ?? self.parent.backgroundColor,
+                                                    grabY: self.curlGrabY, completion: completion)
+                        cover.removeFromSuperview()
+                        self.curlStagingCover = nil
+                    }
+                }
             case .scroll:
                 animation()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: completion)

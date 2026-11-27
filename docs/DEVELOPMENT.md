@@ -100,6 +100,7 @@ RSS 界面回归还验证正文的手动刷新确实重新请求网络。核心�
 - 从正式书架打开已导入的本地书，检查系统侧栏和进度控件显隐时正文不缩窄。保持阅读页打开，折叠到外屏再展开，在两块屏幕核对正文和页码。
 - 在同一页打开和关闭菜单时检查页码与正文位置。折展或切换布局后，即使页码因重排改变，原先读到的文字也应留在视口内。朗读期间重排，检查继续朗读时是否跳段或重复。分别验证系统栏返回和边缘滑动返回，包括自动阅读开启时的边缘手势。
 - `LegadoReaderTests/ReaderPagingGeometryTests` 验证多次调整视口后仍能定位到原文，恢复原尺寸时回到原页码，并覆盖双页进退、右页跳转和章末空白页。
+- 在「仿真」模式录制单栏和双栏的前后翻页及跨章：纸张从侧边绕书脊弯曲，纸背和阴影随弯曲变化，标题与页码随纸张移动。双栏只翻动一张纸，落地后左右页保持连续；开启「减弱动态效果」时直接换页。背景图片、夜间配色和动画中途折展也需检查，避免黑底、残留纸层或阅读位置回退。
 - `LegadoReaderTests/ReaderPanelLayoutTests` 在横向折痕和下半屏遮挡区域下，检查正文与进度控件的实际布局；`Tests/LegadoReaderUITests/ReaderScrollGestureTests.swift` 的 `testDuoNovelUsesWindowWidthAndKeepsThePageWhenOpeningTheMenu` 在 Duo 模拟器上运行，其他设备自动跳过。
 - 在普通 iPhone 和 iPad 上确认横栏操作。加 `-uiLegacyCompatibility` 回归旧版菜单、目录和设置。
 

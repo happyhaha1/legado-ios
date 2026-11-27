@@ -26,6 +26,9 @@
 		A10000000000000000000021 /* ReaderAppearance.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000028 /* ReaderAppearance.swift */; };
 		A10000000000000000000022 /* ReaderSpeechController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000029 /* ReaderSpeechController.swift */; };
 		A10000000000000000000023 /* ReaderTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000002A /* ReaderTextView.swift */; };
+        C04400000000000000000001 /* ReaderCurlAnimation.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04400000000000000000011 /* ReaderCurlAnimation.swift */; };
+        C04400000000000000000002 /* ReaderCurlPhysics.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04400000000000000000012 /* ReaderCurlPhysics.swift */; };
+        C04400000000000000000003 /* ReaderCurlShader.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04400000000000000000013 /* ReaderCurlShader.swift */; };
 		A10000000000000000000024 /* ReaderSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000002B /* ReaderSupport.swift */; };
 		A10000000000000000000025 /* ReaderViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000002C /* ReaderViewModel.swift */; };
 		A10000000000000000000026 /* ReadingStatisticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000002D /* ReadingStatisticsView.swift */; };
@@ -165,6 +168,9 @@
 		A20000000000000000000028 /* ReaderAppearance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderAppearance.swift; sourceTree = "<group>"; };
 		A20000000000000000000029 /* ReaderSpeechController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderSpeechController.swift; sourceTree = "<group>"; };
 		A2000000000000000000002A /* ReaderTextView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderTextView.swift; sourceTree = "<group>"; };
+        C04400000000000000000011 /* ReaderCurlAnimation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderCurlAnimation.swift; sourceTree = "<group>"; };
+        C04400000000000000000012 /* ReaderCurlPhysics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderCurlPhysics.swift; sourceTree = "<group>"; };
+        C04400000000000000000013 /* ReaderCurlShader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderCurlShader.swift; sourceTree = "<group>"; };
 		A2000000000000000000002B /* ReaderSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderSupport.swift; sourceTree = "<group>"; };
 		A2000000000000000000002C /* ReaderViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderViewModel.swift; sourceTree = "<group>"; };
 		A2000000000000000000002D /* ReadingStatisticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingStatisticsView.swift; sourceTree = "<group>"; };
@@ -388,6 +394,9 @@
                 ED2000000000000000000001 /* EPUBReaderView.swift */,
 				A2000000000000000000002C /* ReaderViewModel.swift */,
 				A2000000000000000000002A /* ReaderTextView.swift */,
+                C04400000000000000000011 /* ReaderCurlAnimation.swift */,
+                C04400000000000000000012 /* ReaderCurlPhysics.swift */,
+                C04400000000000000000013 /* ReaderCurlShader.swift */,
 				B20000000000000000000029 /* ReaderScrollView.swift */,
 				A20000000000000000000029 /* ReaderSpeechController.swift */,
 				A20000000000000000000028 /* ReaderAppearance.swift */,
@@ -777,6 +786,9 @@
 				A10000000000000000000021 /* ReaderAppearance.swift in Sources */,
 				A10000000000000000000022 /* ReaderSpeechController.swift in Sources */,
 				A10000000000000000000023 /* ReaderTextView.swift in Sources */,
+                C04400000000000000000001 /* ReaderCurlAnimation.swift in Sources */,
+                C04400000000000000000002 /* ReaderCurlPhysics.swift in Sources */,
+                C04400000000000000000003 /* ReaderCurlShader.swift in Sources */,
 				C01800000000000000000002 /* ReaderComicView.swift in Sources */,
 				C01800000000000000000001 /* ChapterImages.swift in Sources */,
 				B10000000000000000000029 /* ReaderScrollView.swift in Sources */,

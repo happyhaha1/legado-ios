@@ -1137,3 +1137,121 @@ final class DuoPageModeLatchTests: XCTestCase {
         XCTAssertEqual(latch.update(mode: .automatic, allowsSpread: true, pageWidth: 900, minimumPageWidth: 300), .double)
     }
 }
+
+/// The paper model of the page turn: the leaf keeps its length while it bends, the bend follows
+/// continuously from one end of the turn to the other, and the release settles the same way at any
+/// frame rate.
+final class ReaderCurlGeometryTests: XCTestCase {
+    private let width = 320.0
+
+    func testCurlEndpointsMatchTheFlatSheet() {
+        let atRest = ReaderCurlShape.solve(amount: 0, width: width)
+        XCTAssertEqual(atRest.flat, width, accuracy: 1e-9)
+        XCTAssertEqual(atRest.edge, width, accuracy: 1e-5)
+        let turnedOver = ReaderCurlShape.solve(amount: 1, width: width)
+        XCTAssertEqual(turnedOver.flat, 0, accuracy: 1e-9)
+        XCTAssertEqual(turnedOver.radius, 0, accuracy: 1e-9)
+        XCTAssertEqual(turnedOver.edge, -width, accuracy: 1e-5)
+    }
+
+    func testHingedEdgeStaysBoundAndFreeEdgeTravelsSteadily() {
+        // Paper does not stretch and the bound edge cannot lift, so the free edge walks from one
+        // side of the spine to the other at a steady pace and the hinge never moves.
+        for step in 0 ... 200 {
+            let amount = Double(step) / 200
+            let shape = ReaderCurlShape.solve(amount: amount, width: width)
+            XCTAssertTrue(shape.flat.isFinite, "amount \(amount)")
+            XCTAssertTrue(shape.radius.isFinite, "amount \(amount)")
+            XCTAssertGreaterThanOrEqual(shape.flat, 0, "amount \(amount)")
+            XCTAssertGreaterThanOrEqual(shape.radius, 0, "amount \(amount)")
+            XCTAssertEqual(shape.edge, width - 2 * width * amount, accuracy: 0.5, "amount \(amount)")
+            let hinge = shape.point(at: 0)
+            XCTAssertEqual(hinge.x, 0, accuracy: 1e-9, "amount \(amount)")
+            XCTAssertEqual(hinge.z, 0, accuracy: 1e-9, "amount \(amount)")
+        }
+    }
+
+    func testTheSheetMovesContinuouslyThroughTheWholeTurn() {
+        // The turn joins two phases (the bend travelling to the spine, then the fall) and a jump at
+        // the join or anywhere else would pop the paper, so every point of the sheet is followed
+        // across a fine sweep: none of them may leap between two frames.
+        let steps = 1000
+        let samples = 64
+        var previous = sheetPoints(amount: 0, samples: samples)
+        for step in 1 ... steps {
+            let amount = Double(step) / Double(steps)
+            let current = sheetPoints(amount: amount, samples: samples)
+            for index in 0 ..< samples {
+                let dx = current[index].x - previous[index].x
+                let dz = current[index].z - previous[index].z
+                XCTAssertLessThan(hypot(dx, dz), width * 0.02, "amount \(amount), sample \(index)")
+            }
+            previous = current
+        }
+        XCTAssertEqual(previous[samples - 1].x, -width, accuracy: 0.5)
+    }
+
+    /// The sheet's points at an even spread of material positions from the hinge to the free edge.
+    private func sheetPoints(amount: Double, samples: Int) -> [(x: Double, z: Double)] {
+        let shape = ReaderCurlShape.solve(amount: amount, width: width)
+        return (0 ..< samples).map { index in
+            shape.point(at: width * Double(index) / Double(samples - 1))
+        }
+    }
+
+    func testGrabMirrorsTheTiltAndFadesToNothing() {
+        // Held by the top corner the leaf leads with the top, held by the bottom with the bottom.
+        let top = ReaderCurlShape.solve(amount: 0.2, width: width)
+        let shapeTop = ReaderCurlShape.tilt(amount: 0.2, grab: 0.2, flat: top.flat, height: 640)
+        let shapeBottom = ReaderCurlShape.tilt(amount: 0.2, grab: 0.8, flat: top.flat, height: 640)
+        XCTAssertEqual(shapeTop, -shapeBottom, accuracy: 1e-9)
+        XCTAssertGreaterThan(abs(shapeTop), 0.01)
+        XCTAssertEqual(ReaderCurlShape.tilt(amount: 0.2, grab: 0.5, flat: top.flat, height: 640), 0, accuracy: 1e-12)
+        XCTAssertEqual(ReaderCurlShape.tilt(amount: 1, grab: 0.2, flat: 0, height: 640), 0, accuracy: 1e-12)
+        // The axis may not cross the hinge within the page: a bound edge cannot lift.
+        for step in 0 ... 100 {
+            let amount = Double(step) / 100
+            let shape = ReaderCurlShape.solve(amount: amount, width: width)
+            let tilt = ReaderCurlShape.tilt(amount: amount, grab: 0.8, flat: shape.flat, height: 640)
+            XCTAssertLessThanOrEqual(abs(tilt), atan(shape.flat / (0.8 * 640)) + 1e-9, "amount \(amount)")
+        }
+    }
+
+    func testReleaseSettlesIdenticallyAtAnyFrameRate() {
+        // The step is the closed-form solution, so 60 Hz, 120 Hz, one long step and a dropped frame
+        // all describe the same fall: same value at the same time, and never past the landing.
+        func value(after time: Double, step dt: Double) -> Double {
+            var spring = ReaderCurlSpring(value: 0, velocity: 2, target: 1)
+            var elapsed = 0.0
+            while elapsed < time {
+                spring.step(min(dt, time - elapsed))
+                elapsed += dt
+            }
+            return spring.value
+        }
+        let reference = value(after: 0.1, step: 1.0 / 120)
+        XCTAssertEqual(value(after: 0.1, step: 1.0 / 60), reference, accuracy: 1e-6)
+        XCTAssertEqual(value(after: 0.1, step: 0.1), reference, accuracy: 1e-6)
+        XCTAssertEqual(value(after: 0.1, step: 1.0 / 30), reference, accuracy: 1e-6)
+        for step in 0 ... 240 {
+            XCTAssertLessThanOrEqual(value(after: Double(step) / 240, step: 1.0 / 120), 1 + 1e-9)
+        }
+        var spring = ReaderCurlSpring(value: 0, velocity: 2, target: 1)
+        for _ in 0 ..< 60 {
+            spring.step(1.0 / 30)
+        }
+        XCTAssertTrue(spring.isSettled)
+        XCTAssertEqual(spring.value, 1, accuracy: 0.001)
+    }
+
+    func testSpringIgnoresAnUnusableStep() {
+        var spring = ReaderCurlSpring(value: 0.4, velocity: 0, target: 1)
+        let before = spring
+        spring.step(0)
+        spring.step(-1)
+        spring.step(.nan)
+        spring.step(.infinity)
+        XCTAssertEqual(spring.value, before.value)
+        XCTAssertEqual(spring.velocity, before.velocity)
+    }
+}

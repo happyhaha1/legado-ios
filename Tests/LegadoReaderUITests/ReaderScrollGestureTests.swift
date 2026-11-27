@@ -505,7 +505,7 @@ final class ReaderScrollGestureTests: XCTestCase {
         guard #available(iOS 27.1, *) else { throw XCTSkip("Requires iPhone Duo") }
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-uiDemo", "-uiDemoReader", "-uiScrollRegression", "-pageAnim", "0",
+        app.launchArguments = ["-uiDemo", "-uiDemoReader", "-uiScrollRegression", "-pageAnim", "2",
                                "-themeMode", "1", "-textSize", "36", "-headerMode", "0", "-footerMode", "0",
                                "-tipHeaderLeft", "2", "-tipHeaderMiddle", "0", "-tipHeaderRight", "3"]
         app.launch()
