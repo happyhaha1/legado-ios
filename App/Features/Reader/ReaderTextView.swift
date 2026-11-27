@@ -54,6 +54,34 @@ struct ReaderTextPage {
     }
 }
 
+/// One page-turn animation. In-chapter turns and chapter changes both go
+/// through this mapping so a chapter boundary cannot drift into a different
+/// (or missing) transition than an ordinary turn.
+enum ReaderPageTurnAnimation: Equatable {
+    case none
+    case cover(reversed: Bool)
+    case push(reversed: Bool)
+    case curl(reversed: Bool)
+    case scroll
+
+    static func style(pageAnimation: Int, isEInkMode: Bool, direction: Int) -> ReaderPageTurnAnimation {
+        switch isEInkMode ? 4 : pageAnimation {
+        case 4: return .none
+        case 0: return .cover(reversed: direction < 0)
+        case 1: return .push(reversed: direction < 0)
+        case 2: return .curl(reversed: direction < 0)
+        default: return .scroll
+        }
+    }
+
+    /// Only the steady-scroll appearance animates the content offset itself;
+    /// every other appearance animates the layer transition instead.
+    var animatesOffset: Bool {
+        if case .scroll = self { return true }
+        return false
+    }
+}
+
 private final class ReaderLayoutTextView: UITextView {
     var onLayout: ((UITextView) -> Void)?
     var spreadGap: CGFloat?
@@ -213,6 +241,14 @@ struct ReaderTextView: UIViewRepresentable {
     /// Optional accessibility identifier for the trailing page, which is
     /// drawn outside the UITextView's own text container.
     var spreadSecondIdentifier: String? = nil
+    /// Direction of the chapter change that produced `chapterGeneration`:
+    /// `+1`/`-1` when a page turn ran off the chapter edge, `0` for jumps
+    /// (directory, bookmark, menu) which swap content without animation.
+    var chapterTurnDirection = 0
+    /// Runs after the chapter turn animation has been installed. Clearing the
+    /// direction synchronously inside `updateUIView` would mutate SwiftUI
+    /// state during the view update.
+    var onChapterTurnConsumed: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -336,24 +372,43 @@ struct ReaderTextView: UIViewRepresentable {
                     attributes: bodyAttributes
                 ))
             }
-            context.coordinator.isApplyingContent = true
-            view.textContainerInset = .init(
-                top: CGFloat(paddingTop + headerInset),
-                left: CGFloat(paddingLeft),
-                bottom: CGFloat(paddingBottom + footerInset),
-                right: CGFloat(paddingRight)
-            )
-            if let layoutView = view as? ReaderLayoutTextView, layoutView.spreadGap != spreadGap {
-                layoutView.spreadGap = spreadGap
-                layoutView.applySpreadContainer()
+            let applyContent = {
+                context.coordinator.isApplyingContent = true
+                view.textContainerInset = .init(
+                    top: CGFloat(paddingTop + headerInset),
+                    left: CGFloat(paddingLeft),
+                    bottom: CGFloat(paddingBottom + footerInset),
+                    right: CGFloat(paddingRight)
+                )
+                if let layoutView = view as? ReaderLayoutTextView, layoutView.spreadGap != spreadGap {
+                    layoutView.spreadGap = spreadGap
+                    layoutView.applySpreadContainer()
+                }
+                view.textStorage.setAttributedString(rendered)
+                context.coordinator.isApplyingContent = false
+                // Publish the new text height before scrolling: right after
+                // setAttributedString the scroll view still reports the previous
+                // content size, so a last-page offset would clamp to the top.
+                view.layoutIfNeeded()
+                context.coordinator.scroll(to: position, in: view, preservingAnchor: !primaryContentChanged)
             }
-            view.textStorage.setAttributedString(rendered)
-            context.coordinator.isApplyingContent = false
-            // Publish the new text height before scrolling: right after
-            // setAttributedString the scroll view still reports the previous
-            // content size, so a last-page offset would clamp to the top.
-            view.layoutIfNeeded()
-            context.coordinator.scroll(to: position, in: view, preservingAnchor: !primaryContentChanged)
+            if chapterChanged, effectivePageAnimation != 3, chapterTurnDirection != 0 {
+                // A page turn crossed the chapter edge: enter the new chapter
+                // with the configured animation instead of an instant swap.
+                context.coordinator.isTurningPage = true
+                let style = ReaderPageTurnAnimation.style(
+                    pageAnimation: pageAnimation,
+                    isEInkMode: isEInkMode,
+                    direction: chapterTurnDirection
+                )
+                context.coordinator.runTurn(style, in: view, animation: applyContent) {
+                    [weak coordinator = context.coordinator] in
+                    coordinator?.isTurningPage = false
+                    DispatchQueue.main.async { coordinator?.parent.onChapterTurnConsumed() }
+                }
+            } else {
+                applyContent()
+            }
             let generation = context.coordinator.layoutGeneration
             DispatchQueue.main.async { [weak coordinator = context.coordinator] in
                 guard coordinator?.layoutGeneration == generation else { return }
@@ -435,7 +490,7 @@ struct ReaderTextView: UIViewRepresentable {
         private var pendingContinuationPosition: Int?
         var needsDeferredRender = false
         var isApplyingContent = false
-        private var isTurningPage = false
+        fileprivate var isTurningPage = false
         private var isRenderingAutoPage = false
         private var lastReportedPage: Int?
         private var autoPageProgress: CGFloat = 0
@@ -1229,38 +1284,52 @@ struct ReaderTextView: UIViewRepresentable {
                 }
             }
             isTurningPage = true
-            let completion: (Bool) -> Void = { [weak self] _ in self?.isTurningPage = false }
-            switch parent.isEInkMode ? 4 : parent.pageAnimation {
-            case 4:
-                view.setContentOffset(CGPoint(x: 0, y: target), animated: false)
-                isTurningPage = false
-            case 0:
+            let style = ReaderPageTurnAnimation.style(
+                pageAnimation: parent.pageAnimation,
+                isEInkMode: parent.isEInkMode,
+                direction: direction
+            )
+            runTurn(style, in: view) {
+                view.setContentOffset(CGPoint(x: 0, y: target), animated: style.animatesOffset)
+            } completion: { [weak self] in
+                self?.isTurningPage = false
+            }
+        }
+
+        /// The only place that installs a page animation.
+        func runTurn(_ style: ReaderPageTurnAnimation, in view: UITextView,
+                     animation: @escaping () -> Void, completion: @escaping () -> Void) {
+            switch style {
+            case .none:
+                animation()
+                completion()
+            case .cover(let reversed):
                 let transition = CATransition()
                 transition.duration = 0.3
-                transition.type = direction > 0 ? .reveal : .moveIn
-                transition.subtype = direction > 0 ? .fromRight : .fromLeft
+                transition.type = reversed ? .moveIn : .reveal
+                transition.subtype = reversed ? .fromLeft : .fromRight
                 view.layer.add(transition, forKey: "reader-cover")
-                view.setContentOffset(CGPoint(x: 0, y: target), animated: false)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.31) { [weak self] in self?.isTurningPage = false }
-            case 1:
+                animation()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.31, execute: completion)
+            case .push(let reversed):
                 let transition = CATransition()
                 transition.duration = 0.3
                 transition.type = .push
-                transition.subtype = direction > 0 ? .fromRight : .fromLeft
+                transition.subtype = reversed ? .fromLeft : .fromRight
                 view.layer.add(transition, forKey: "reader-slide")
-                view.setContentOffset(CGPoint(x: 0, y: target), animated: false)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.31) { [weak self] in self?.isTurningPage = false }
-            case 2:
+                animation()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.31, execute: completion)
+            case .curl(let reversed):
                 UIView.transition(
                     with: view,
                     duration: 0.38,
-                    options: direction > 0 ? .transitionCurlUp : .transitionCurlDown,
-                    animations: { view.setContentOffset(CGPoint(x: 0, y: target), animated: false) },
-                    completion: completion
+                    options: reversed ? .transitionCurlDown : .transitionCurlUp,
+                    animations: animation,
+                    completion: { _ in completion() }
                 )
-            default:
-                view.setContentOffset(CGPoint(x: 0, y: target), animated: true)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in self?.isTurningPage = false }
+            case .scroll:
+                animation()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: completion)
             }
         }
 

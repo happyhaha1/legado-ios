@@ -1033,3 +1033,48 @@ final class ReaderComicGeometryTests: XCTestCase {
         XCTAssertGreaterThan(lastPosition, blocks[2].range.location)
     }
 }
+
+final class ReaderTurnAnimationTests: XCTestCase {
+    /// Appearance values: 0 覆盖, 1 滑动, 2 仿真, 3 滚动, 4 无动画.
+    func testTurnAnimationMappingKeepsDirectionAndEInkOverride() {
+        XCTAssertEqual(ReaderPageTurnAnimation.style(pageAnimation: 0, isEInkMode: false, direction: 1), .cover(reversed: false))
+        XCTAssertEqual(ReaderPageTurnAnimation.style(pageAnimation: 0, isEInkMode: false, direction: -1), .cover(reversed: true))
+        XCTAssertEqual(ReaderPageTurnAnimation.style(pageAnimation: 1, isEInkMode: false, direction: 1), .push(reversed: false))
+        XCTAssertEqual(ReaderPageTurnAnimation.style(pageAnimation: 1, isEInkMode: false, direction: -1), .push(reversed: true))
+        XCTAssertEqual(ReaderPageTurnAnimation.style(pageAnimation: 2, isEInkMode: false, direction: 1), .curl(reversed: false))
+        XCTAssertEqual(ReaderPageTurnAnimation.style(pageAnimation: 2, isEInkMode: false, direction: -1), .curl(reversed: true))
+        XCTAssertEqual(ReaderPageTurnAnimation.style(pageAnimation: 3, isEInkMode: false, direction: 1), .scroll)
+        XCTAssertEqual(ReaderPageTurnAnimation.style(pageAnimation: 4, isEInkMode: false, direction: 1), .none)
+        XCTAssertEqual(ReaderPageTurnAnimation.style(pageAnimation: 0, isEInkMode: true, direction: -1), .none)
+    }
+
+    func testOnlySteadyScrollAnimatesTheContentOffset() {
+        XCTAssertTrue(ReaderPageTurnAnimation.scroll.animatesOffset)
+        XCTAssertFalse(ReaderPageTurnAnimation.none.animatesOffset)
+        XCTAssertFalse(ReaderPageTurnAnimation.cover(reversed: false).animatesOffset)
+        XCTAssertFalse(ReaderPageTurnAnimation.push(reversed: true).animatesOffset)
+        XCTAssertFalse(ReaderPageTurnAnimation.curl(reversed: false).animatesOffset)
+    }
+}
+
+final class DuoPageModeLatchTests: XCTestCase {
+    func testAutomaticModeNeedsExtraWidthBeforeItSplitsAndExtraShrinkBeforeItJoins() {
+        var latch = DuoPageModeLatch()
+        let minimum: CGFloat = 300
+        XCTAssertEqual(latch.update(mode: .automatic, allowsSpread: true, pageWidth: 300, minimumPageWidth: minimum), .single)
+        XCTAssertEqual(latch.update(mode: .automatic, allowsSpread: true, pageWidth: 317, minimumPageWidth: minimum), .single)
+        XCTAssertEqual(latch.update(mode: .automatic, allowsSpread: true, pageWidth: 318, minimumPageWidth: minimum), .double)
+        XCTAssertEqual(latch.update(mode: .automatic, allowsSpread: true, pageWidth: 290, minimumPageWidth: minimum), .double)
+        XCTAssertEqual(latch.update(mode: .automatic, allowsSpread: true, pageWidth: 281, minimumPageWidth: minimum), .single)
+        XCTAssertEqual(latch.update(mode: .automatic, allowsSpread: true, pageWidth: 280, minimumPageWidth: minimum), .single)
+    }
+
+    func testExplicitModesAndUnavailableSpreadsBypassTheLatch() {
+        var latch = DuoPageModeLatch()
+        XCTAssertEqual(latch.update(mode: .single, allowsSpread: true, pageWidth: 900, minimumPageWidth: 300), .single)
+        XCTAssertEqual(latch.update(mode: .double, allowsSpread: true, pageWidth: 10, minimumPageWidth: 300), .double)
+        XCTAssertEqual(latch.update(mode: .automatic, allowsSpread: false, pageWidth: 900, minimumPageWidth: 300), .single)
+        XCTAssertEqual(latch.update(mode: .automatic, allowsSpread: true, pageWidth: nil, minimumPageWidth: 300), .single)
+        XCTAssertEqual(latch.update(mode: .automatic, allowsSpread: true, pageWidth: 900, minimumPageWidth: 300), .double)
+    }
+}

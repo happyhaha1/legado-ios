@@ -372,6 +372,34 @@ enum DuoNovelPageMode: String, CaseIterable {
     }
 }
 
+/// Hysteresis for the automatic single/double decision. A fold transition sweeps
+/// the window through the width threshold, and a bare threshold flaps between one
+/// and two columns on the way; this latch settles once (WeRead keeps the spine
+/// fixed for the duration of a foldable resize for the same reason).
+struct DuoPageModeLatch: Equatable {
+    private(set) var isDouble = false
+    static let enterMargin: CGFloat = 1.06
+    static let exitMargin: CGFloat = 0.94
+
+    mutating func update(mode: DuoNovelPageMode, allowsSpread: Bool, pageWidth: CGFloat?,
+                         minimumPageWidth: CGFloat) -> DuoNovelPageMode {
+        guard mode == .automatic else {
+            isDouble = mode == .double
+            return mode
+        }
+        guard allowsSpread, let pageWidth else {
+            isDouble = false
+            return .single
+        }
+        if pageWidth >= minimumPageWidth * Self.enterMargin {
+            isDouble = true
+        } else if pageWidth < minimumPageWidth * Self.exitMargin {
+            isDouble = false
+        }
+        return isDouble ? .double : .single
+    }
+}
+
 struct DuoNovelPageLayout: Equatable {
     let reading: CGRect
     let spreadGap: CGFloat?
@@ -387,11 +415,10 @@ struct DuoNovelPageLayout: Equatable {
         var reading = window
         var gap: CGFloat?
         var lowerPanel: CGRect?
-        if let hinge, hinge.height > hinge.width, hinge.minX > 0, hinge.maxX < window.maxX {
-            let gutter = max(hinge.width + 4, 44)
-            let leftEdge = (hinge.midX - gutter / 2).rounded(.down)
-            let rightEdge = (hinge.midX + gutter / 2).rounded(.up)
-            let pageWidth = min(leftEdge, window.maxX - rightEdge).rounded(.down)
+        if let hinge, let split = Self.horizontalDivision(size: size, hinge: hinge) {
+            let leftEdge = split.leftEdge
+            let rightEdge = split.rightEdge
+            let pageWidth = split.pageWidth
             if mode != .single, allowsSpread, pageWidth >= minimumPageWidth {
                 gap = rightEdge - leftEdge
                 reading.origin.x = leftEdge - pageWidth
@@ -412,6 +439,18 @@ struct DuoNovelPageLayout: Equatable {
         self.lowerPanel = lowerPanel
         self.occlusions = occlusions.map { $0.intersection(reading) }.filter { !$0.isNull && !$0.isEmpty }
         bottomInset = lowerPanel == nil ? min(homeInset, 8) : 0
+    }
+
+    /// Widest page each half of a vertical fold can hold. Kept in one place so the
+    /// automatic mode latch measures exactly what the layout will use.
+    static func horizontalDivision(size: CGSize, hinge: CGRect)
+        -> (leftEdge: CGFloat, rightEdge: CGFloat, pageWidth: CGFloat)? {
+        let window = CGRect(origin: .zero, size: size)
+        guard hinge.height > hinge.width, hinge.minX > 0, hinge.maxX < window.maxX else { return nil }
+        let gutter = max(hinge.width + 4, 44)
+        let leftEdge = (hinge.midX - gutter / 2).rounded(.down)
+        let rightEdge = (hinge.midX + gutter / 2).rounded(.up)
+        return (leftEdge, rightEdge, min(leftEdge, window.maxX - rightEdge).rounded(.down))
     }
 
     func topInset(minimum: CGFloat) -> CGFloat {
@@ -482,6 +521,15 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
     @Environment(\.displayScale) private var displayScale
     @State private var traits = WindowTraits()
     @State private var windowGeometry: WindowGeometry?
+    @State private var pageModeLatch = DuoPageModeLatch()
+    @State private var effectiveMode: DuoNovelPageMode = .single
+
+    private struct DuoModeRequest: Equatable {
+        let mode: DuoNovelPageMode
+        let allowsSpread: Bool
+        let pageWidth: CGFloat?
+        let minimumPageWidth: CGFloat
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -495,16 +543,19 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
             let divisionActive = windowGeometry?.division != nil
                 ? windowGeometry?.divisionActive == true : traits.hinge?.isActive == true
             let isCover = display == .cover
+            // The inner display can become visible before its inactive fold is reported.
+            let flatFold = display == .inner && window.width > window.height
+                ? CGRect(x: window.width / 2, y: 0, width: 0, height: window.height) : nil
+            let split = (division ?? flatFold).flatMap {
+                DuoNovelPageLayout.horizontalDivision(size: window, hinge: $0)
+            }
             let isDuo = !full.isEmpty && (traits.verticalBar || division != nil || display != nil)
             Group {
                 if isDuo {
-                    // The inner display can become visible before its inactive fold is reported.
-                    let flatFold = display == .inner && window.width > window.height
-                        ? CGRect(x: window.width / 2, y: 0, width: 0, height: window.height) : nil
                     let layout = DuoNovelPageLayout(size: window, hinge: division ?? flatFold,
                                                    hingeActive: divisionActive,
                                                    occlusions: readingOcclusions(cover: isCover, size: window), homeInset: traits.homeInset,
-                                                   mode: mode, allowsSpread: allowsSpread, minimumPageWidth: minimumPageWidth)
+                                                   mode: effectiveMode, allowsSpread: allowsSpread, minimumPageWidth: minimumPageWidth)
                     ZStack(alignment: .topLeading) {
                         content(layout)
                             .frame(width: layout.reading.width, height: layout.reading.height)
@@ -533,6 +584,14 @@ struct DuoNovelReaderWindow<Content: View, Controls: View>: View {
                 }
             }
             .onChange(of: isDuo, initial: true) { _, value in onDuoChanged(value) }
+            .onChange(of: DuoModeRequest(mode: mode, allowsSpread: allowsSpread,
+                                         pageWidth: split?.pageWidth,
+                                         minimumPageWidth: minimumPageWidth), initial: true) { _, request in
+                effectiveMode = pageModeLatch.update(mode: request.mode,
+                                                     allowsSpread: request.allowsSpread,
+                                                     pageWidth: request.pageWidth,
+                                                     minimumPageWidth: request.minimumPageWidth)
+            }
         }
         .background {
             GeometryReader { proxy in

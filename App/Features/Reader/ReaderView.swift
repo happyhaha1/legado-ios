@@ -54,6 +54,7 @@ struct ReaderView: View {
     @State private var readerRenderRevision = 0
     @State private var isWaitingForNextChapter = false
     @State private var isWaitingForPreviousChapter = false
+    @State private var pendingChapterTurn = 0
     @State private var httpTTSEngines: [HttpTTS] = []
     @State private var resumesSpeechAfterChapterLoad = false
     @State private var speechTimerTask: Task<Void, Never>?
@@ -878,6 +879,7 @@ struct ReaderView: View {
                 }
                 if model.canGoNext {
                     showsReaderMenu = false
+                    pendingChapterTurn = 1
                     readerPosition = boundaryPosition
                     saveProgress(immediate: true)
                     readerJumpPosition = nil
@@ -897,6 +899,7 @@ struct ReaderView: View {
                 }
                 guard model.canGoPrevious else { return }
                 showsReaderMenu = false
+                pendingChapterTurn = -1
                 readerPosition = boundaryPosition
                 saveProgress(immediate: true)
                 readerJumpPosition = nil
@@ -922,7 +925,9 @@ struct ReaderView: View {
             onPageChanged: pageDidChange,
             onTapAction: handleTapAction,
             holdsDisplayedPage: waitingForChapter,
-            chapterGeneration: model.displayedChapterGeneration
+            chapterGeneration: model.displayedChapterGeneration,
+            chapterTurnDirection: pendingChapterTurn,
+            onChapterTurnConsumed: { pendingChapterTurn = 0 }
         )
         configuration.spreadGap = spreadGap
         return configuration
@@ -1340,6 +1345,7 @@ struct ReaderView: View {
         stopSpeechIfNeeded()
         showsReaderMenu = false
         saveProgress(immediate: true)
+        pendingChapterTurn = 0
         readerJumpPosition = nil
         if direction < 0 { model.goPrevious() } else { model.goNext() }
         readerPosition = model.requestedPosition
@@ -2223,6 +2229,7 @@ struct ReaderView: View {
         let currentPosition = model.hasLoadedCurrentChapter ? readerPosition : model.requestedPosition
         guard index != model.currentIndex || target != currentPosition else { return }
         stopSpeechForContentChange()
+        pendingChapterTurn = 0
         saveProgress(immediate: true)
         readerJumpPosition = nil
         readerPosition = target
