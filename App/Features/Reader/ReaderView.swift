@@ -16,11 +16,12 @@ struct ReaderView: View {
     @EnvironmentObject private var replaceRules: ReplaceRuleLibraryModel
     @EnvironmentObject private var activity: ReadingActivityModel
     @StateObject private var model: ReaderViewModel
+    @EnvironmentObject private var notes: BookNotesModel
     private var book: Book { model.book }
     @State private var sourceSwitchBook: Book?
     @StateObject private var speech = ReaderSpeechController()
     private enum ReaderSheet: String, Identifiable {
-        case bookmarks, autoRead, appearance, search, settings, clickActions, editor
+        case bookmarks, autoRead, appearance, search, settings, clickActions, editor, notes
         var id: Self { self }
     }
 
@@ -45,12 +46,15 @@ struct ReaderView: View {
     @State private var showsFontImporter = false
     @State private var fontError: String?
     @State private var readerJumpPosition: Int?
+    @State private var pendingNoteDraft: BookNoteDraft?
     @State private var contentSearchQuery = ""
     @State private var readerPosition = 0
     @State private var readerPageRanges: [NSRange] = []
     @State private var speechPageEnd = 0
     @State private var currentPage = 1
     @State private var totalPages = 1
+    /// Chapter generation that produced the current `currentPage`/`totalPages`.
+    @State private var pageMetricsGeneration = -1
     @State private var readerRenderRevision = 0
     @State private var isWaitingForNextChapter = false
     @State private var isWaitingForPreviousChapter = false
@@ -140,7 +144,8 @@ struct ReaderView: View {
     init(prepared model: ReaderViewModel) {
         _pageAnimation = State(initialValue: model.book.readConfig?.pageAnim.flatMap { $0 >= 0 ? $0 : nil }
             ?? Self.globalPageAnimation())
-        _readerPosition = State(initialValue: min(model.requestedPosition, max(0, model.content.utf16.count - 1)))
+        let initialDisplay = model.displayPosition(forSourcePosition: model.requestedPosition)
+        _readerPosition = State(initialValue: min(initialDisplay, max(0, model.displayContent.utf16.count - 1)))
         _model = StateObject(wrappedValue: model)
     }
 
@@ -307,6 +312,7 @@ struct ReaderView: View {
             case .settings: readerSettings
             case .clickActions: clickActionSettings
             case .editor: contentEditor
+            case .notes: notesSheet
             }
         }
         .fullScreenCover(isPresented: $showsTableOfContents) { tableOfContents }
@@ -326,7 +332,9 @@ struct ReaderView: View {
                     }
                     await activity.endReading(book)
                     model.applySourceSwitch(report, source: source)
-                    readerPosition = report.book.durChapterPos
+                    readerPosition = model.hasLoadedCurrentChapter
+                        ? model.displayPosition(forSourcePosition: report.book.durChapterPos)
+                        : report.book.durChapterPos
                     readerJumpPosition = nil
                     readerPageRanges = []
                     readerRenderRevision &+= 1
@@ -341,7 +349,9 @@ struct ReaderView: View {
 
     private var readerLoadingTasks: some View {
         Color.clear
-        .onChange(of: replaceRules.rules) { rules in model.replaceReadingRules(rules, at: readerPosition) }
+        .onChange(of: replaceRules.rules) { rules in
+            model.replaceReadingRules(rules, at: model.sourcePosition(forDisplayPosition: readerPosition))
+        }
         .task(id: model.chapterLoadGeneration) {
             isWaitingForNextChapter = false
             isWaitingForPreviousChapter = false
@@ -351,20 +361,24 @@ struct ReaderView: View {
             guard !Task.isCancelled else { return }
             readerJumpPosition = nil
             readerPageRanges = []
-            if needsInitialPosition { readerPosition = model.requestedPosition }
+            if needsInitialPosition {
+                readerPosition = model.displayPosition(forSourcePosition: model.requestedPosition)
+            }
             await model.load(rules: model.usesReplaceRules ? replaceRules.rules : [])
             guard !Task.isCancelled else { return }
             if needsInitialPosition {
+                let displayPosition = model.displayPosition(forSourcePosition: model.requestedPosition)
                 readerPosition = pageAnimation == 3
-                    ? continuousPosition(model.requestedPosition, content: model.content)
-                    : min(model.requestedPosition, max(model.content.utf16.count - 1, 0))
+                    ? continuousPosition(displayPosition, content: model.displayContent)
+                    : min(displayPosition, max(model.displayContent.utf16.count - 1, 0))
             }
             // Keep writes ordered without delaying the chapter request or its first render.
             await pending?.value
             guard !Task.isCancelled else { return }
             if progressSaveGeneration == pendingGeneration { progressSaveTask = nil }
             if let chapter = model.currentChapter {
-                await library.updateProgress(for: book, chapter: chapter, position: readerPosition)
+                await library.updateProgress(for: book, chapter: chapter,
+                                             position: model.sourcePosition(forDisplayPosition: readerPosition))
             }
             if resumesSpeechAfterChapterLoad, !model.content.isEmpty {
                 resumesSpeechAfterChapterLoad = false
@@ -372,7 +386,9 @@ struct ReaderView: View {
             }
         }
         .task(id: "\(model.chapterLoadGeneration):\(model.currentIndex):\(model.hasLoadedCurrentChapter)") {
-            model.checkForNewChapters(using: library) { readerPosition }
+            model.checkForNewChapters(using: library) {
+                model.sourcePosition(forDisplayPosition: readerPosition)
+            }
         }
         .task(id: "\(model.chapterLoadGeneration):\(pageAnimation == 3):\(model.hasLoadedCurrentChapter):\(model.scrollRevision):\(model.chapters.count)") {
             guard pageAnimation == 3 else { return }
@@ -414,9 +430,10 @@ struct ReaderView: View {
             }
         }
         .onChange(of: speech.currentSegmentIndex) { index in
-            guard model.paragraphs.indices.contains(index), !readAloudByPage else { return }
+            guard model.displayParagraphs.indices.contains(index), !readAloudByPage else { return }
             readerJumpPosition = nil
-            DispatchQueue.main.async { readerJumpPosition = model.paragraphs[index].id }
+            let paragraph = model.displayParagraphs[index]
+            DispatchQueue.main.async { readerJumpPosition = paragraph.id }
         }
         .onChange(of: readAloudByPage) { _ in
             restartSpeechAfterReaderLayoutChange()
@@ -477,7 +494,7 @@ struct ReaderView: View {
                     } controls: { usesFloatingProgress in
                         if usesFloatingProgress {
                             ReaderChapterSlider(directory: model.directory, currentNumber: model.currentChapterNumber,
-                                                progress: chapterProgress, onSelect: { index in
+                                                progress: chapterProgress(), onSelect: { index in
                                 if index != model.currentIndex { navigate(to: index) }
                             }, floatingTitle: model.title,
                                                 onPrevious: model.canGoPrevious ? { moveChapter(-1) } : nil,
@@ -572,27 +589,14 @@ struct ReaderView: View {
             .foregroundStyle(foregroundColor)
             .background(backgroundColor.ignoresSafeArea())
         } else {
-            ReaderPageTurnContainer(surface: pageTurnSurface) {
-                VStack(spacing: 0) {
-                    if let duoLayout {
-                        duoReaderHeader(duoLayout)
-                    } else if headerVisible {
-                        readerTipBar(isHeader: true)
-                    }
-                    readerSurface(spreadGap: duoLayout?.spreadGap)
-                        .transaction { $0.animation = nil }
-                        .allowsHitTesting(!waitingForChapter)
-                        .accessibilityHidden(waitingForChapter)
-                    if let duoLayout {
-                        duoReaderFooter(duoLayout)
-                    } else {
-                        readerFooter(spreadGap: nil)
-                    }
-                }
-                .background(activeBackgroundImage == nil ? backgroundColor : .clear)
+            ReaderPageTurnContainer(surface: pageTurnSurface, appearanceIdentity: pageAppearanceIdentity,
+                                    chrome: { page, total in
+                AnyView(readerPageContent(duoLayout: duoLayout, snapshotPage: page, snapshotTotal: total))
+            }) {
+                readerPageContent(duoLayout: duoLayout)
             }
             .frame(maxWidth: duoLayout == nil ? readingColumnMaxWidth : .infinity)
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {
                 if waitingForChapter, model.isWaitingForSource || model.onlineSourceID == nil {
                     ReaderChapterLoadingOverlay(title: model.title, foreground: foregroundColor, background: backgroundColor)
@@ -618,7 +622,55 @@ struct ReaderView: View {
         }
     }
 
-    private func duoReaderHeader(_ layout: DuoNovelPageLayout) -> some View {
+    /// Both live and prepared pages use the same chrome and layout. Prepared
+    /// text is painted from TextKit's existing pagination without moving the reader.
+    private func readerPageContent(duoLayout: DuoNovelPageLayout?, snapshotPage: Int? = nil,
+                                   snapshotTotal: Int? = nil) -> some View {
+        VStack(spacing: 0) {
+            if let duoLayout {
+                duoReaderHeader(duoLayout, page: snapshotPage, total: snapshotTotal)
+            } else if headerVisible {
+                readerTipBar(isHeader: true, page: snapshotPage, total: snapshotTotal)
+            }
+            if snapshotPage != nil {
+                Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                readerSurface(spreadGap: duoLayout?.spreadGap)
+                    .transaction { $0.animation = nil }
+                    .allowsHitTesting(!waitingForChapter)
+                    .accessibilityHidden(waitingForChapter)
+            }
+            if let duoLayout {
+                duoReaderFooter(duoLayout, page: snapshotPage, total: snapshotTotal)
+            } else {
+                readerFooter(spreadGap: nil, page: snapshotPage, total: snapshotTotal)
+            }
+        }
+        .background(activeBackgroundImage == nil ? backgroundColor : .clear)
+    }
+
+    private var pageAppearanceIdentity: Int {
+        var hasher = Hasher()
+        for value in [headerPaddingBottom, headerPaddingLeft, headerPaddingRight, headerPaddingTop,
+                      footerPaddingBottom, footerPaddingLeft, footerPaddingRight, footerPaddingTop,
+                      Double(duoHeadingHeight)] { hasher.combine(value) }
+        for value in [tipHeaderLeft, tipHeaderMiddle, tipHeaderRight, tipFooterLeft, tipFooterMiddle,
+                      tipFooterRight, headerMode, footerMode, currentPage > 0 ? totalPages : 0] { hasher.combine(value) }
+        hasher.combine(showHeaderLine)
+        hasher.combine(showFooterLine)
+        hasher.combine(showsReaderMenu)
+        hasher.combine(hideStatusBar)
+        hasher.combine(themeMode)
+        hasher.combine(theme)
+        hasher.combine(activeBackgroundImage?.hash)
+        hasher.combine(model.title)
+        hasher.combine(book.name)
+        hasher.combine(model.commentsTarget(at: model.currentIndex) != nil)
+        hasher.combine(Int(Date.timeIntervalSinceReferenceDate / 30))
+        return hasher.finalize()
+    }
+
+    private func duoReaderHeader(_ layout: DuoNovelPageLayout, page: Int? = nil, total: Int? = nil) -> some View {
         let showsHeading = headerMode != 2
         let headingHeight = showsHeading ? duoHeadingHeight : 0
         let bandHeight = layout.topInset(minimum: showsHeading ? headingHeight + headerPaddingTop + headerPaddingBottom : 0)
@@ -626,9 +678,11 @@ struct ReaderView: View {
         return ZStack(alignment: .topLeading) {
             if showsHeading {
                 duoHeading(layout, page: 0, y: y, height: headingHeight,
-                           title: layout.spreadGap == nil ? model.title : book.name)
+                           title: layout.spreadGap == nil ? model.title : book.name,
+                           snapshotPage: page, snapshotTotal: total)
                 if layout.spreadGap != nil {
-                    duoHeading(layout, page: 1, y: y, height: headingHeight, title: model.title)
+                    duoHeading(layout, page: 1, y: y, height: headingHeight, title: model.title,
+                               snapshotPage: page, snapshotTotal: total)
                 }
             }
         }
@@ -641,14 +695,16 @@ struct ReaderView: View {
         .allowsHitTesting(false)
     }
 
-    private func duoHeading(_ layout: DuoNovelPageLayout, page: Int, y: CGFloat, height: CGFloat, title: String) -> some View {
+    private func duoHeading(_ layout: DuoNovelPageLayout, page: Int, y: CGFloat, height: CGFloat, title: String,
+                            snapshotPage: Int? = nil, snapshotTotal: Int? = nil) -> some View {
         let width = layout.headingWidth(page: page, y: y, height: height, left: headerPaddingLeft, right: headerPaddingRight)
         let customized = layout.spreadGap == nil && (tipHeaderLeft != 2 || tipHeaderMiddle != 0 || tipHeaderRight != 3)
         return Group {
             if customized {
                 TimelineView(.periodic(from: .now, by: 30)) { context in
                     readerTipRow([tipHeaderLeft, tipHeaderMiddle, tipHeaderRight], date: context.date,
-                                 showDivider: false, isHeader: true, horizontalPadding: false)
+                                 showDivider: false, isHeader: true, horizontalPadding: false,
+                                 page: snapshotPage, total: snapshotTotal)
                 }
             } else {
                 Text(title)
@@ -694,7 +750,7 @@ struct ReaderView: View {
         isAutoReading = false
         saveProgress(immediate: true)
         showsReaderMenu = false
-        sourceSwitchBook = model.bookForSourceSwitch(position: readerPosition)
+        sourceSwitchBook = model.bookForSourceSwitch(position: model.sourcePosition(forDisplayPosition: readerPosition))
     }
 
     private func openChapterComments(at index: Int) {
@@ -703,10 +759,10 @@ struct ReaderView: View {
         chapterCommentsTarget = target
     }
 
-    private func duoReaderFooter(_ layout: DuoNovelPageLayout) -> some View {
+    private func duoReaderFooter(_ layout: DuoNovelPageLayout, page: Int? = nil, total: Int? = nil) -> some View {
         let sides = layout.footerSideInset
         return VStack(spacing: 0) {
-            readerFooter(spreadGap: layout.spreadGap)
+            readerFooter(spreadGap: layout.spreadGap, page: page, total: total)
                 .opacity(showsReaderMenu ? 0 : 1)
                 .accessibilityHidden(showsReaderMenu)
                 .allowsHitTesting(!showsReaderMenu)
@@ -717,14 +773,16 @@ struct ReaderView: View {
         .frame(minHeight: layout.footerInset, alignment: .bottom)
     }
 
-    @ViewBuilder private func readerFooter(spreadGap: CGFloat?) -> some View {
+    @ViewBuilder private func readerFooter(spreadGap: CGFloat?, page: Int? = nil, total: Int? = nil) -> some View {
+        let currentPage = page ?? self.currentPage
+        let totalPages = total ?? self.totalPages
         let showsComments = pageAnimation != 3 && model.commentsTarget(at: model.currentIndex) != nil
         if let spreadGap {
             if footerVisible || showsComments {
                 HStack(spacing: 0) {
-                    spreadFolio(currentPage, visible: footerVisible)
+                    spreadFolio(currentPage, visible: footerVisible, total: totalPages)
                     Color.clear.frame(width: spreadGap, height: 0).accessibilityHidden(true)
-                    spreadFolio(currentPage + 1, visible: footerVisible && currentPage < totalPages)
+                    spreadFolio(currentPage + 1, visible: footerVisible && currentPage < totalPages, total: totalPages)
                 }
                 .overlay(alignment: .trailing) {
                     if showsComments && !readerPageRanges.isEmpty && currentPage + 1 >= totalPages {
@@ -736,18 +794,18 @@ struct ReaderView: View {
         } else if showsComments {
             // Keep a stable footer when the last page adds the chapter comments button.
             HStack(spacing: 0) {
-                if footerVisible { readerTipBar(isHeader: false) }
+                if footerVisible { readerTipBar(isHeader: false, page: page, total: total) }
                 Spacer(minLength: 0)
                 if !readerPageRanges.isEmpty, currentPage == totalPages { chapterEndCommentsButton }
             }
             .frame(minHeight: 44)
         } else if footerVisible {
-            readerTipBar(isHeader: false)
+            readerTipBar(isHeader: false, page: page, total: total)
         }
     }
 
-    private func spreadFolio(_ page: Int, visible: Bool) -> some View {
-        Text(visible && !showsReaderMenu ? "\(page)/\(totalPages)" : " ")
+    private func spreadFolio(_ page: Int, visible: Bool, total: Int) -> some View {
+        Text(visible && !showsReaderMenu ? "\(page)/\(total)" : " ")
             .font(.system(size: 12).monospacedDigit())
             .foregroundStyle(foregroundColor.opacity(0.75))
             .frame(maxWidth: .infinity)
@@ -774,15 +832,15 @@ struct ReaderView: View {
     @ViewBuilder private func readerSurface(spreadGap: CGFloat?) -> some View {
         if model.hasImageContent, let chapter = model.currentChapter {
             VStack(spacing: 0) {
-                ReaderComicView(blocks: model.imageBlocks, source: model.imageSource, book: model.book, chapter: chapter,
+                ReaderComicView(blocks: model.displayImageBlocks, source: model.imageSource, book: model.book, chapter: chapter,
                     background: activeBackgroundImage == nil ? resolvedStyle.background : .clear,
                     foreground: resolvedStyle.foreground, fontSize: CGFloat(fontSize),
-                    requestedPosition: model.requestedPosition, jumpPosition: readerJumpPosition,
+                    requestedPosition: model.displayRequestedPosition, jumpPosition: readerJumpPosition,
                     onPosition: { position, page, count in
                         readerPosition = position
                         currentPage = page
                         totalPages = count
-                        readerPageRanges = model.imageBlocks.compactMap { block in
+                        readerPageRanges = model.displayImageBlocks.compactMap { block in
                             if case .image = block.content { return block.range }; return nil
                         }
                     }, onTap: { showsReaderMenu.toggle() })
@@ -801,7 +859,7 @@ struct ReaderView: View {
         } else if pageAnimation == 3 {
             ReaderScrollView(
                 configuration: readerTextConfiguration,
-                chapters: model.visibleScrollChapters,
+                chapters: model.displayScrollChapters,
                 resetID: model.scrollRevision,
                 activeIndex: model.currentIndex,
                 loadingAhead: model.isLoadingScrollAhead,
@@ -815,7 +873,7 @@ struct ReaderView: View {
                         model.updateContinuousPosition(chapter: index)
                         readerJumpPosition = nil
                     }
-                    let resolved = min(max(position, 0), model.content.utf16.count)
+                    let resolved = min(max(position, 0), model.displayContent.utf16.count)
                     if readerPosition != resolved { readerPosition = resolved }
                 },
                 onRetainChapters: { model.retainContinuousChapters($0) },
@@ -833,10 +891,10 @@ struct ReaderView: View {
             text: readerDisplayText,
             title: model.title,
             previousTitle: pageAnimation == 3 ? model.previousTitle : nil,
-            previousText: pageAnimation == 3 ? model.previousContent : "",
+            previousText: pageAnimation == 3 ? model.displayContent(for: model.previousContent) : "",
             isPreviousReady: pageAnimation == 3 && model.isPreviousWindowReady,
             continuationTitle: pageAnimation == 3 ? model.continuationTitle : nil,
-            continuationText: pageAnimation == 3 ? model.continuationContent : "",
+            continuationText: pageAnimation == 3 ? model.displayContent(for: model.continuationContent) : "",
             isContinuationReady: pageAnimation == 3 && model.isContinuationWindowReady,
             isVolume: model.currentChapter?.isVolume == true,
             fontSize: fontSize,
@@ -865,7 +923,7 @@ struct ReaderView: View {
             clickActions: clickActions,
             backgroundColor: activeBackgroundImage == nil ? resolvedStyle.background : .clear,
             foregroundColor: resolvedStyle.foreground,
-            requestedPosition: pageAnimation == 3 ? readerPosition : model.requestedPosition,
+            requestedPosition: pageAnimation == 3 ? readerPosition : model.displayRequestedPosition,
             jumpPosition: readerJumpPosition,
             renderRevision: readerRenderRevision,
             readerPosition: $readerPosition,
@@ -878,7 +936,12 @@ struct ReaderView: View {
             secondsPerScreen: Double(autoReadSpeed),
             onReachedEnd: { boundaryPosition in
                 if pageAnimation == 3 {
-                    requestNextChapter()
+                    if model.canGoNext {
+                        requestNextChapter()
+                    } else {
+                        isAutoReading = false
+                        saveProgress(immediate: true, completion: model.currentIndex)
+                    }
                     return
                 }
                 if model.canGoNext {
@@ -891,9 +954,12 @@ struct ReaderView: View {
                     // text here makes the absolute UTF-16 offset belong to the
                     // previous chapter while progress is saved under the next.
                     model.goNext()
-                    readerPosition = model.requestedPosition
+                    readerPosition = model.hasLoadedCurrentChapter
+                        ? model.displayPosition(forSourcePosition: model.requestedPosition)
+                        : model.requestedPosition
                 } else {
                     isAutoReading = false
+                    saveProgress(immediate: true, completion: model.currentIndex)
                 }
             },
             onReachedStart: { boundaryPosition in
@@ -908,21 +974,23 @@ struct ReaderView: View {
                 saveProgress(immediate: true)
                 readerJumpPosition = nil
                 model.goPrevious(position: Int.max)
-                if model.hasLoadedCurrentChapter { readerPosition = max(0, model.content.utf16.count - 1) }
+                if model.hasLoadedCurrentChapter { readerPosition = max(0, model.displayContent.utf16.count - 1) }
             },
             onEnteredPrevious: { position in
                 guard pageAnimation == 3, model.canGoPrevious, model.hasPreviousWindow else { return }
                 saveProgress(immediate: true)
-                readerPosition = continuousPosition(position, content: model.previousContent)
+                let display = continuousPosition(position, content: model.displayContent(for: model.previousContent))
+                readerPosition = display
                 readerJumpPosition = nil
-                model.promotePrevious(position: readerPosition)
+                model.promotePrevious(position: model.sourcePosition(forDisplayPosition: display, in: model.previousContent))
             },
             onEnteredContinuation: { position in
                 guard pageAnimation == 3, model.canGoNext, model.hasContinuationWindow else { return }
                 saveProgress(immediate: true)
-                readerPosition = continuousPosition(position, content: model.continuationContent)
+                let display = continuousPosition(position, content: model.displayContent(for: model.continuationContent))
+                readerPosition = display
                 readerJumpPosition = nil
-                model.promoteContinuation(position: readerPosition)
+                model.promoteContinuation(position: model.sourcePosition(forDisplayPosition: display, in: model.continuationContent))
             },
             onDeferredRender: { readerRenderRevision &+= 1 },
             onCancelNextLoading: { isWaitingForNextChapter = false },
@@ -964,7 +1032,7 @@ struct ReaderView: View {
     }
 
     private var readerDisplayText: String {
-        if !model.content.isEmpty { return model.content }
+        if !model.content.isEmpty { return model.displayContent }
         if pageAnimation == 3 {
             return String(repeating: "\n", count: 80)
         }
@@ -1017,13 +1085,13 @@ struct ReaderView: View {
     }
 
 
-    private func readerTipBar(isHeader: Bool) -> some View {
+    private func readerTipBar(isHeader: Bool, page: Int? = nil, total: Int? = nil) -> some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
             readerTipRow(
                 isHeader ? [tipHeaderLeft, tipHeaderMiddle, tipHeaderRight] : [tipFooterLeft, tipFooterMiddle, tipFooterRight],
                 date: context.date,
                 showDivider: isHeader ? showHeaderLine : showFooterLine,
-                isHeader: isHeader
+                isHeader: isHeader, page: page, total: total
             )
             .padding(.top, isHeader ? headerPaddingTop : footerPaddingTop)
             .padding(.bottom, isHeader ? headerPaddingBottom : footerPaddingBottom)
@@ -1032,13 +1100,13 @@ struct ReaderView: View {
     }
 
     private func readerTipRow(_ values: [Int], date: Date, showDivider: Bool, isHeader: Bool,
-                              horizontalPadding: Bool = true) -> some View {
+                              horizontalPadding: Bool = true, page: Int? = nil, total: Int? = nil) -> some View {
         HStack(spacing: 8) {
-            Text(readerTipText(values[0], date: date))
+            Text(readerTipText(values[0], date: date, page: page, total: total))
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Text(readerTipText(values[1], date: date))
+            Text(readerTipText(values[1], date: date, page: page, total: total))
                 .frame(maxWidth: .infinity, alignment: .center)
-            Text(readerTipText(values[2], date: date))
+            Text(readerTipText(values[2], date: date, page: page, total: total))
                 .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .font(.system(size: 12))
@@ -1051,13 +1119,15 @@ struct ReaderView: View {
         }
     }
 
-    private func readerTipText(_ value: Int, date: Date) -> String {
+    private func readerTipText(_ value: Int, date: Date, page: Int? = nil, total: Int? = nil) -> String {
+        let currentPage = page ?? self.currentPage
+        let totalPages = total ?? self.totalPages
         var time: String { date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) }
         var battery: Int {
             let level = UIDevice.current.batteryLevel
             return level >= 0 ? Int((level * 100).rounded()) : 100
         }
-        var progressText: String { String(format: "%.1f%%", chapterProgress * 100) }
+        var progressText: String { String(format: "%.1f%%", chapterProgress(page: page, total: total) * 100) }
         switch value {
         case 1: return model.title
         case 2: return time
@@ -1086,15 +1156,17 @@ struct ReaderView: View {
         }
     }
 
-    private var chapterProgress: Double {
+    private func chapterProgress(page: Int? = nil, total: Int? = nil) -> Double {
         let count = model.directory.readableIndices.count
         guard count > 0, model.currentChapterNumber > 0 else { return 0 }
-        return (Double(model.currentChapterNumber - 1) + chapterPageFraction) / Double(count)
+        return (Double(model.currentChapterNumber - 1) + chapterPageFraction(page: page, total: total)) / Double(count)
     }
 
-    private var chapterPageFraction: Double {
+    private func chapterPageFraction(page: Int? = nil, total: Int? = nil) -> Double {
         guard model.hasLoadedCurrentChapter, !model.content.isEmpty else { return 0 }
+        let totalPages = total ?? self.totalPages
         guard totalPages > 1 else { return 1 }
+        let currentPage = page ?? self.currentPage
         return min(max(Double(max(currentPage - 1, 0)) / Double(totalPages - 1), 0), 1)
     }
 
@@ -1234,6 +1306,11 @@ struct ReaderView: View {
             showsReaderMenu = false
             activeSheet = .bookmarks
         }
+        Button("笔记", systemImage: "note.text") {
+            showsReaderMenu = false
+            pendingNoteDraft = captureNoteDraft()
+            activeSheet = .notes
+        }
         Button(isAutoReading ? "停止自动阅读" : "自动阅读", systemImage: isAutoReading ? "stop" : "play") {
             if isAutoReading {
                 isAutoReading = false
@@ -1290,7 +1367,7 @@ struct ReaderView: View {
                 .disabled(!model.canGoPrevious)
                 .opacity(model.canGoPrevious ? 1 : 0.25)
             ReaderChapterSlider(directory: model.directory, currentNumber: model.currentChapterNumber,
-                                progress: chapterProgress) { index in
+                                progress: chapterProgress()) { index in
                 if index != model.currentIndex { navigate(to: index) }
             }
             readerChromeIconButton("chevron.right", label: "下一章") { moveChapter(1) }
@@ -1355,7 +1432,9 @@ struct ReaderView: View {
         pendingChapterTurn = 0
         readerJumpPosition = nil
         if direction < 0 { model.goPrevious() } else { model.goNext() }
-        readerPosition = model.requestedPosition
+        readerPosition = model.hasLoadedCurrentChapter
+            ? model.displayPosition(forSourcePosition: model.requestedPosition)
+            : model.requestedPosition
     }
 
     private func requestNextChapter() {
@@ -1390,9 +1469,9 @@ struct ReaderView: View {
         isWaitingForPreviousChapter = false
         saveProgress(immediate: true)
         readerJumpPosition = nil
-        let position = max(model.previousContent.utf16.count - 1, 0)
-        readerPosition = position
-        model.promotePrevious(position: position)
+        let display = max(model.displayContent(for: model.previousContent).utf16.count - 1, 0)
+        readerPosition = display
+        model.promotePrevious(position: model.sourcePosition(forDisplayPosition: display, in: model.previousContent))
     }
 
     private func startAutoReading() {
@@ -1407,6 +1486,7 @@ struct ReaderView: View {
     }
 
     private func pageDidChange() {
+        pageMetricsGeneration = model.displayedChapterGeneration
         saveProgress()
         guard enableReadRecord else { return }
         Task { await activity.checkpoint(book) }
@@ -1908,7 +1988,7 @@ struct ReaderView: View {
         case 9:
             showsReaderMenu = false
             stopSpeechForContentChange()
-            let updatedBook = model.toggleReplaceRules(position: readerPosition)
+            let updatedBook = model.toggleReplaceRules(position: model.sourcePosition(forDisplayPosition: readerPosition))
             saveReaderSetting(updatedBook) { $0.useReplaceRule = updatedBook.readConfig?.useReplaceRule }
         case 10:
             showsReaderMenu = false
@@ -1920,9 +2000,9 @@ struct ReaderView: View {
             isAutoReading = false
             configureSpeech()
             if let engine = selectedHTTPEngine {
-                speech.pauseOrResumeHTTP(engine: engine, text: model.content, continuesAcrossChapters: true)
+                speech.pauseOrResumeHTTP(engine: engine, text: model.displayContent, continuesAcrossChapters: true)
             } else {
-                speech.pauseOrResume(text: model.content, continuesAcrossChapters: true)
+                speech.pauseOrResume(text: model.displayContent, continuesAcrossChapters: true)
             }
         default: break
         }
@@ -1939,11 +2019,18 @@ struct ReaderView: View {
                         set: { value in
                             guard value != model.usesParagraphResegmentation else { return }
                             stopSpeechForContentChange()
-                            let updatedBook = model.toggleParagraphResegmentation(position: readerPosition)
+                            let position = model.sourcePosition(forDisplayPosition: readerPosition)
+                            let updatedBook = model.toggleParagraphResegmentation(position: position)
                             saveReaderSetting(updatedBook) { $0.reSegment = value }
                         }
                     ))
                     .accessibilityIdentifier("readerResegmentToggle")
+                    Picker("正文简繁", selection: textConversionBinding) {
+                        ForEach(model.textConversionModes) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .accessibilityIdentifier("readerTextConversionPicker")
                     Button("编辑本章正文") {
                         editedContent = model.content
                         contentEditError = nil
@@ -2087,7 +2174,7 @@ struct ReaderView: View {
         stopSpeechIfNeeded()
         Task {
             await model.load(rules: replaceRules.rules, forceRefresh: true)
-            readerPosition = min(readerPosition, model.content.utf16.count)
+            readerPosition = min(readerPosition, model.displayContent.utf16.count)
         }
     }
 
@@ -2107,7 +2194,7 @@ struct ReaderView: View {
         Task {
             do {
                 try await model.saveEditedContent(editedContent)
-                readerPosition = min(readerPosition, editedContent.utf16.count)
+                readerPosition = min(readerPosition, model.displayContent.utf16.count)
                 if activeSheet == .editor { activeSheet = nil }
             } catch {
                 contentEditError = error.localizedDescription
@@ -2161,7 +2248,49 @@ struct ReaderView: View {
     private var contentSearchResults: [ReaderParagraph] {
         let query = contentSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return [] }
-        return model.paragraphs.filter { $0.text.localizedCaseInsensitiveContains(query) }
+        return model.displayParagraphs.filter { $0.text.localizedCaseInsensitiveContains(query) }
+    }
+
+    private var notesSheet: some View {
+        BookNotesView(model: notes, book: book, initialDraft: pendingNoteDraft) { note in
+            pendingNoteDraft = nil
+            navigate(to: note.chapterIndex, position: note.chapterPosition)
+        }
+        .readingPresentationDetents([.medium, .large])
+        .onDisappear { pendingNoteDraft = nil }
+    }
+
+    private func captureNoteDraft() -> BookNoteDraft? {
+        guard let chapter = model.currentChapter, !chapter.isVolume else { return nil }
+        let position = model.sourcePosition(forDisplayPosition: readerPosition)
+        let paragraph = model.paragraphs.last(where: { $0.id <= position && !$0.text.isEmpty })
+        let quote = paragraph.map { String($0.text.prefix(120)) } ?? ""
+        return BookNoteDraft(
+            chapterIndex: model.currentIndex,
+            chapterTitle: chapter.title,
+            position: position,
+            quote: quote
+        )
+    }
+
+    private var textConversionBinding: Binding<ReadingTextConversionMode> {
+        Binding(
+            get: { model.textConversion },
+            set: { mode in
+                guard mode != model.textConversion else { return }
+                stopSpeechForContentChange()
+                let display = readerPosition
+                let source = model.sourcePosition(forDisplayPosition: display)
+                let updatedBook = model.setTextConversion(mode, currentDisplayPosition: display)
+                readerPosition = model.displayPosition(forSourcePosition: source)
+                saveReaderSetting(updatedBook) { $0.textConversion = mode == .original ? nil : mode }
+                readerJumpPosition = nil
+                readerPageRanges = []
+                currentPage = 1
+                totalPages = 1
+                readerRenderRevision &+= 1
+            }
+        )
     }
 
     private var bookmarksSheet: some View {
@@ -2202,14 +2331,17 @@ struct ReaderView: View {
 
     private var bookmarkSaved: Bool {
         let page = currentPage - 1
-        let range = pageAnimation != 3 && readerPageRanges.indices.contains(page) ? readerPageRanges[page] : nil
-        return !model.bookmarks(at: readerPosition, in: activity.bookmarks, pageRange: range).isEmpty
+        let position = model.sourcePosition(forDisplayPosition: readerPosition)
+        let range = pageAnimation != 3 && readerPageRanges.indices.contains(page)
+            ? model.sourceRange(forDisplayRange: readerPageRanges[page])
+            : nil
+        return !model.bookmarks(at: position, in: activity.bookmarks, pageRange: range).isEmpty
     }
 
     private func addBookmark() {
         guard !isSavingBookmark, !bookmarkSaved, let chapter = model.currentChapter else { return }
         let currentBook = book
-        let position = readerPosition
+        let position = model.sourcePosition(forDisplayPosition: readerPosition)
         let content = model.content
         isSavingBookmark = true
         Task {
@@ -2233,34 +2365,71 @@ struct ReaderView: View {
     private func navigate(to index: Int, position: Int = 0) {
         guard model.chapters.indices.contains(index), !model.chapters[index].isVolume else { return }
         let target = max(0, position)
-        let currentPosition = model.hasLoadedCurrentChapter ? readerPosition : model.requestedPosition
+        let currentPosition = model.hasLoadedCurrentChapter
+            ? model.sourcePosition(forDisplayPosition: readerPosition)
+            : model.requestedPosition
         guard index != model.currentIndex || target != currentPosition else { return }
         stopSpeechForContentChange()
         pendingChapterTurn = 0
         saveProgress(immediate: true)
         readerJumpPosition = nil
-        readerPosition = target
+        let displayTarget = model.hasLoadedCurrentChapter && index == model.currentIndex
+            ? model.displayPosition(forSourcePosition: target)
+            : target
+        readerPosition = displayTarget
         if index != model.currentIndex || !model.hasLoadedCurrentChapter {
             model.select(index: index, position: target)
         } else {
             let generation = model.chapterLoadGeneration
             DispatchQueue.main.async {
-                if model.chapterLoadGeneration == generation { readerJumpPosition = target }
+                if model.chapterLoadGeneration == generation { readerJumpPosition = displayTarget }
             }
         }
     }
 
-    private func saveProgress(immediate: Bool = false) {
+    private func saveProgress(immediate: Bool = false, completion: Int? = nil) {
+        guard !BackupRuntimeState.isRestoring else { return }
         guard model.hasLoadedCurrentChapter, let chapter = model.currentChapter else { return }
-        let position = readerPosition
+        let position = model.sourcePosition(forDisplayPosition: readerPosition)
+        let completedChapterIndex = completion ?? completedLastChapterIndex()
         let currentBook = book
+        let restoreGeneration = BackupRuntimeState.generation
         progressSaveGeneration &+= 1
         progressSaveTask?.cancel()
         progressSaveTask = Task { @MainActor [weak library] in
             if !immediate { try? await Task.sleep(nanoseconds: 100_000_000) }
-            guard !Task.isCancelled, let library else { return }
-            await library.updateProgress(for: currentBook, chapter: chapter, position: position)
+            guard !Task.isCancelled, let library,
+                  !BackupRuntimeState.isRestoring,
+                  restoreGeneration == BackupRuntimeState.generation else { return }
+            await library.updateProgress(for: currentBook, chapter: chapter, position: position,
+                                         completedChapterIndex: completedChapterIndex)
         }
+    }
+
+    /// Non-nil only when the visible layout proves the reader is on the final
+    /// page of the final chapter. Page metrics survive chapter changes for a
+    /// moment, so they are trusted only when captured for the currently
+    /// displayed chapter generation; page mode additionally requires the page
+    /// ranges to cover the whole displayed text exactly.
+    private func completedLastChapterIndex() -> Int? {
+        // Continuous mode reports a whole chapter as one page, so its metrics
+        // cannot prove the reader saw the final line; that mode marks
+        // completion from the explicit reached-end callback instead.
+        guard pageAnimation != 3,
+              model.hasLoadedCurrentChapter,
+              !isWaitingForNextChapter,
+              pendingChapterTurn == 0,
+              !model.displayContent.isEmpty,
+              !model.canGoNext,
+              totalPages > 1,
+              currentPage == totalPages,
+              pageMetricsGeneration == model.displayedChapterGeneration,
+              let first = readerPageRanges.first,
+              let last = readerPageRanges.last,
+              first.location == 0,
+              readerPageRanges.count == totalPages,
+              last.location + last.length == model.displayContent.utf16.count else { return nil }
+        return model.currentIndex
     }
 
 
@@ -2321,10 +2490,10 @@ struct ReaderView: View {
             speakPage(at: pageIndex, from: readerPosition)
             return
         }
-        let start = model.paragraphs.lastIndex(where: { $0.id <= readerPosition }) ?? 0
-        let text = model.paragraphs.indices.contains(start)
-            ? model.paragraphs[start...].map(\.text).joined(separator: "\n")
-            : model.content
+        let start = model.displayParagraphs.lastIndex(where: { $0.id <= readerPosition }) ?? 0
+        let text = model.displayParagraphs.indices.contains(start)
+            ? model.displayParagraphs[start...].map(\.text).joined(separator: "\n")
+            : model.displayContent
         if let engine = selectedHTTPEngine {
             speech.speakHTTP(
                 engine: engine,
@@ -2351,7 +2520,7 @@ struct ReaderView: View {
             continueSpeechToNextPage()
             return
         }
-        let pageText = (model.content as NSString).substring(with: pageRange)
+        let pageText = (model.displayContent as NSString).substring(with: pageRange)
         if let engine = selectedHTTPEngine {
             speech.speakHTTP(
                 engine: engine,
@@ -2387,7 +2556,7 @@ struct ReaderView: View {
                generation == model.chapterLoadGeneration,
                speechGeneration == speechStartGeneration,
                bookURL == model.book.bookUrl, chapterIndex == model.currentIndex else { return }
-            speech.prefetchHTTP(engine: engine, text: content, limit: 10)
+            speech.prefetchHTTP(engine: engine, text: model.displayContent(for: content), limit: 10)
         }
     }
 
@@ -2401,7 +2570,9 @@ struct ReaderView: View {
         resumesSpeechAfterChapterLoad = true
         readerJumpPosition = nil
         model.goNext()
-        readerPosition = model.requestedPosition
+        readerPosition = model.hasLoadedCurrentChapter
+            ? model.displayPosition(forSourcePosition: model.requestedPosition)
+            : model.requestedPosition
     }
 
     private func moveSpeechToChapter(direction: Int) {
@@ -2412,7 +2583,9 @@ struct ReaderView: View {
         resumesSpeechAfterChapterLoad = true
         readerJumpPosition = nil
         if direction < 0 { model.goPrevious() } else { model.goNext() }
-        readerPosition = model.requestedPosition
+        readerPosition = model.hasLoadedCurrentChapter
+            ? model.displayPosition(forSourcePosition: model.requestedPosition)
+            : model.requestedPosition
     }
 
     private func scheduleSpeechTimer() {

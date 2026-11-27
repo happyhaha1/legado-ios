@@ -63,11 +63,15 @@ final class BookLibraryModel: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var updateMessage: String?
     @Published private(set) var isCheckingUpdates = false
+    /// Shelf-wide filter layered *over* manual groups; manual group membership
+    /// itself stays untouched.
+    @Published private(set) var smartGroup: BookshelfSmartGroup = .all
 
     private let repository: any BookRepository
     private let localDirectory: URL
     let localFiles: LocalFileService
     private let localService = LocalBookService.live()
+    private let noteRepository: any BookNoteRepository
     private let txtTocRuleRepository: SQLiteConfigurationRepository?
     let updateCoordinator: BookUpdateCoordinator
     private let chapterRepository: any BookChapterRepository
@@ -94,7 +98,8 @@ final class BookLibraryModel: ObservableObject {
         groupRepository: any BookGroupRepository = InMemoryBookGroupRepository(),
         chapterCache: ChapterContentCache = .live(),
         progressDefaults: UserDefaults = .standard,
-        txtTocRuleRepository: SQLiteConfigurationRepository? = nil
+        txtTocRuleRepository: SQLiteConfigurationRepository? = nil,
+        noteRepository: any BookNoteRepository = FileBookNoteRepository.live()
     ) {
         self.repository = repository
         self.localDirectory = localDirectory ?? FileManager.default.temporaryDirectory.appendingPathComponent("LegadoLocalBooks")
@@ -105,6 +110,7 @@ final class BookLibraryModel: ObservableObject {
         self.groupRepository = groupRepository
         self.progressDefaults = progressDefaults
         self.txtTocRuleRepository = txtTocRuleRepository
+        self.noteRepository = noteRepository
         pendingProgress = (progressDefaults.data(forKey: pendingProgressKey)
             .flatMap { try? JSONDecoder().decode([String: BookProgress].self, from: $0) }) ?? [:]
     }
@@ -180,6 +186,49 @@ final class BookLibraryModel: ObservableObject {
             if generation == loadGeneration, booksGeneration == bookSaveGeneration, groupsGeneration == groupSaveGeneration {
                 errorMessage = error.localizedDescription
             }
+        }
+    }
+
+    /// Quiesces in-flight shelf writes before a backup restore replaces the
+    /// database and notes files in place.
+    func prepareForRestore() async {
+        loadGeneration &+= 1
+        bookSaveGeneration &+= 1
+        groupSaveGeneration &+= 1
+        _ = await bookSaveTask?.value
+        _ = await groupSaveTask?.value
+        await waitForSourceSwitch()
+        bookSaveTask = nil
+        groupSaveTask = nil
+    }
+
+    /// Re-reads catalog data from disk after a restore, landing the restored
+    /// file content even though in-memory arrays were nonempty.
+    func reloadAfterRestore() async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        let restoreGeneration = BackupRuntimeState.generation
+        pendingProgress = (progressDefaults.data(forKey: pendingProgressKey)
+            .flatMap { try? JSONDecoder().decode([String: BookProgress].self, from: $0) }) ?? [:]
+        do {
+            async let storedBooks = repository.load()
+            async let storedGroups = groupRepository.load()
+            let loadedBooks = try await storedBooks
+            let loadedGroups = try await storedGroups
+            guard generation == loadGeneration,
+                  restoreGeneration == BackupRuntimeState.generation else { return }
+            books = loadedBooks
+            persistedBooks = loadedBooks
+            groups = loadedGroups
+            persistedGroups = loadedGroups
+            smartGroup = .all
+            errorMessage = nil
+            updateMessage = nil
+            await chapterCache.invalidateMemory()
+        } catch {
+            guard generation == loadGeneration,
+                  restoreGeneration == BackupRuntimeState.generation else { return }
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -318,10 +367,20 @@ final class BookLibraryModel: ObservableObject {
         while let save = sourceSwitchSaveTask { _ = await save.value }
     }
 
-    func updateProgress(for book: Book, chapter: BookChapter, position: Int = 0, epubLocation: String? = nil) async {
+    func updateProgress(for book: Book, chapter: BookChapter, position: Int = 0, epubLocation: String? = nil,
+                        completedChapterIndex: Int? = nil) async {
+        guard !BackupRuntimeState.isRestoring else { return }
         await waitForSourceSwitch()
         guard let index = books.firstIndex(where: { $0.bookUrl == book.bookUrl }) else {
             var reading = book
+            if let completedChapterIndex {
+                if reading.readConfig == nil { reading.readConfig = BookReadConfig() }
+                reading.readConfig?.completedChapterIndex = completedChapterIndex
+            } else if let completed = reading.readConfig?.completedChapterIndex, chapter.index < completed {
+                // Resuming an earlier chapter is genuine current progress, so a
+                // stale "finished" marker must not survive it.
+                reading.readConfig?.completedChapterIndex = nil
+            }
             if epubLocation != nil, reading.readConfig == nil { reading.readConfig = BookReadConfig() }
             reading.readConfig?.epubLocation = epubLocation
             reading.durChapterIndex = chapter.index
@@ -333,6 +392,12 @@ final class BookLibraryModel: ObservableObject {
             return
         }
         var updated = books
+        if let completedChapterIndex {
+            if updated[index].readConfig == nil { updated[index].readConfig = BookReadConfig() }
+            updated[index].readConfig?.completedChapterIndex = completedChapterIndex
+        } else if let completed = updated[index].readConfig?.completedChapterIndex, chapter.index < completed {
+            updated[index].readConfig?.completedChapterIndex = nil
+        }
         if epubLocation != nil, updated[index].readConfig == nil { updated[index].readConfig = BookReadConfig() }
         updated[index].readConfig?.epubLocation = epubLocation
         updated[index].durChapterIndex = chapter.index
@@ -363,6 +428,7 @@ final class BookLibraryModel: ObservableObject {
     }
 
     private func persistPendingProgress() {
+        guard !BackupRuntimeState.isRestoring else { return }
         if pendingProgress.isEmpty {
             progressDefaults.removeObject(forKey: pendingProgressKey)
         } else if let data = try? JSONEncoder().encode(pendingProgress) {
@@ -480,6 +546,40 @@ final class BookLibraryModel: ObservableObject {
     }
 
     func books(in group: BookGroup, defaultSort: Int = BookshelfSort.recentRead.rawValue) -> [Book] {
+        sortedBooks(in: group, defaultSort: defaultSort)
+    }
+
+    /// Manual group membership and ordering, filtered by the shelf-wide smart
+    /// group (全部/未读/在读/已读完) computed from real progress metadata.
+    func books(in group: BookGroup,
+               smartGroup: BookshelfSmartGroup,
+               defaultSort: Int = BookshelfSort.recentRead.rawValue) -> [Book] {
+        BookshelfSmartGroupResolver.books(sortedBooks(in: group, defaultSort: defaultSort), in: smartGroup)
+    }
+
+    /// Shelf-wide smart filter across every manual group.
+    func books(in smartGroup: BookshelfSmartGroup,
+               defaultSort: Int = BookshelfSort.recentRead.rawValue) -> [Book] {
+        let all = groups.first { $0.groupId == BookGroup.idAll }
+            ?? BookGroup(groupId: BookGroup.idAll, groupName: "全部", order: 0)
+        return BookshelfSmartGroupResolver.books(sortedBooks(in: all, defaultSort: defaultSort), in: smartGroup)
+    }
+
+    /// Counts across the whole shelf, independent of the selected manual group.
+    var smartGroupCounts: [BookshelfSmartGroup: Int] {
+        BookshelfSmartGroupResolver.counts(books)
+    }
+
+    func selectSmartGroup(_ group: BookshelfSmartGroup) {
+        guard smartGroup != group else { return }
+        smartGroup = group
+    }
+
+    func makeNotesModel() -> BookNotesModel {
+        BookNotesModel(repository: noteRepository)
+    }
+
+    private func sortedBooks(in group: BookGroup, defaultSort: Int) -> [Book] {
         let filtered: [Book]
         let customMask = groups.filter { $0.groupId > 0 }.reduce(Int64(0)) { $0 | $1.groupId }
         switch group.groupId {
@@ -786,6 +886,7 @@ final class BookLibraryModel: ObservableObject {
 
     @discardableResult
     private func persist(_ updated: [Book], progressBook: Book? = nil, write: (@Sendable () async throws -> Void)? = nil) async -> Bool {
+        guard !BackupRuntimeState.isRestoring else { return false }
         // Publish before suspending so the next mutation sees the latest
         // shelf. Serialize disk writes to keep their order identical to it.
         books = updated
@@ -817,6 +918,7 @@ final class BookLibraryModel: ObservableObject {
 
     @discardableResult
     private func persistGroups(_ updated: [BookGroup]) async -> Bool {
+        guard !BackupRuntimeState.isRestoring else { return false }
         groups = updated
         groupSaveGeneration &+= 1
         let generation = groupSaveGeneration

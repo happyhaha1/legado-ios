@@ -138,13 +138,21 @@ public struct BookReadConfig: Codable, Hashable, Sendable {
     public var closeCredits = 0
     public var playMode = 0
     public var playSpeed: Float = 1
+    /// Simplified/Traditional display conversion for this book. `nil`/`.original`
+    /// keeps the source text untouched; persistence always stores the source.
+    public var textConversion: ReadingTextConversionMode?
+    /// Index of the last chapter whose end the reader actually reached. Only a
+    /// marker equal to the current last chapter counts as finished, so a source
+    /// that later appends chapters returns the book to "reading" automatically.
+    public var completedChapterIndex: Int?
 
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
         case reverseToc, pageAnim, reSegment, imageStyle, useReplaceRule, delTag, ttsEngine
         case splitLongChapter, readSimulating, startDate, startChapter, dailyChapters
-        case openCredits, closeCredits, playMode, playSpeed, epubLocation
+        case openCredits, closeCredits, playMode, playSpeed, epubLocation, textConversion
+        case completedChapterIndex
     }
 
     public init(from decoder: Decoder) throws {
@@ -166,6 +174,9 @@ public struct BookReadConfig: Codable, Hashable, Sendable {
         closeCredits = try value.decodeIfPresent(Int.self, forKey: .closeCredits) ?? 0
         playMode = try value.decodeIfPresent(Int.self, forKey: .playMode) ?? 0
         playSpeed = try value.decodeIfPresent(Float.self, forKey: .playSpeed) ?? 1
+        textConversion = try value.decodeIfPresent(Int.self, forKey: .textConversion)
+            .flatMap(ReadingTextConversionMode.init(rawValue:))
+        completedChapterIndex = try value.decodeIfPresent(Int.self, forKey: .completedChapterIndex)
     }
 }
 

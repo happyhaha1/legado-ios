@@ -45,6 +45,9 @@ public enum ChapterContentCacheError: Error, LocalizedError, Equatable {
 public struct ChapterContentStamp: Sendable {
     fileprivate let file: URL
     fileprivate let value: UUID
+    /// Global invalidation epoch. A stamp from an earlier memory generation is
+    /// never current, even if its per-file marker survived.
+    fileprivate let epoch: UInt64
 }
 
 public actor ChapterContentCache {
@@ -54,30 +57,52 @@ public actor ChapterContentCache {
     // NSCache synchronizes access. Only the cache actor creates or invalidates stamps.
     private final class Versions: @unchecked Sendable {
         let values = NSCache<NSURL, NSUUID>()
+        private let lock = NSLock()
+        private var epoch: UInt64 = 1
+
         init() { values.countLimit = 128 }
+
+        func currentEpoch() -> UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            return epoch
+        }
+
+        func bumpEpoch() {
+            lock.lock()
+            epoch &+= 1
+            lock.unlock()
+        }
     }
     private nonisolated let versions = Versions()
 
     public nonisolated func isCurrent(_ stamp: ChapterContentStamp) -> Bool {
-        (versions.values.object(forKey: stamp.file as NSURL) as UUID?) == stamp.value
+        guard stamp.epoch == versions.currentEpoch() else { return false }
+        return (versions.values.object(forKey: stamp.file as NSURL) as UUID?) == stamp.value
     }
 
-    private func stamp(for file: URL) -> ChapterContentStamp {
+    private func stamp(for file: URL, epoch: UInt64? = nil) -> ChapterContentStamp {
         let key = file as NSURL
         let value = versions.values.object(forKey: key) ?? NSUUID()
         versions.values.setObject(value, forKey: key)
-        return .init(file: file, value: value as UUID)
+        return .init(file: file, value: value as UUID, epoch: epoch ?? versions.currentEpoch())
     }
 
     fileprivate func stampedContent(bookURL: String, chapterURL: String) throws -> (CachedChapterContent, ChapterContentStamp)? {
+        // A load that began before `invalidateMemory()` must not hand back a
+        // stamp from the new epoch; binding the entry epoch keeps it stale.
+        let epoch = versions.currentEpoch()
         guard let entry = try load(bookURL: bookURL, chapterURL: chapterURL) else { return nil }
-        return (entry, stamp(for: fileURL(bookURL: bookURL, chapterURL: chapterURL)))
+        return (entry, stamp(for: fileURL(bookURL: bookURL, chapterURL: chapterURL), epoch: epoch))
     }
 
     fileprivate func storeAndStamp(_ entry: CachedChapterContent) throws -> ChapterContentStamp? {
+        // Same rule for writes: a save started before invalidation completes with
+        // the epoch it began in, so it never becomes current afterwards.
+        let epoch = versions.currentEpoch()
         try save(entry)
         let file = fileURL(bookURL: entry.bookURL, chapterURL: entry.chapterURL)
-        return FileManager.default.fileExists(atPath: file.path) ? stamp(for: file) : nil
+        return FileManager.default.fileExists(atPath: file.path) ? stamp(for: file, epoch: epoch) : nil
     }
 
     private let directory: URL
@@ -313,10 +338,21 @@ public actor ChapterContentCache {
         guard FileManager.default.fileExists(atPath: directory.path) else { return }
         try FileManager.default.removeItem(at: directory)
         recent?.removeAllObjects()
+        versions.bumpEpoch()
         versions.values.removeAllObjects()
         for url in observers.keys { notify(url) }
         sizeUpperBound = 0
         storageReady = false
+    }
+
+    /// Drops the in-memory copies and every validity marker without touching
+    /// chapter bodies on disk. A backup restore uses this so downloaded offline
+    /// text survives while a reader resumed from stale prepared state re-reads
+    /// instead of trusting old content.
+    public func invalidateMemory() async {
+        versions.bumpEpoch()
+        versions.values.removeAllObjects()
+        recent?.removeAllObjects()
     }
 
     public func statistics() throws -> (entries: Int, bytes: Int) {

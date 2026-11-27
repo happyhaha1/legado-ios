@@ -9,6 +9,10 @@ struct LegadoApp: App {
     @StateObject private var readingActivity: ReadingActivityModel
     @StateObject private var rssLibrary: RSSLibraryModel
     @StateObject private var ruleSubscriptions: RuleSubscriptionModel
+    @StateObject private var bookNotes = BookNotesModel()
+    @State private var isRestoring = false
+    @State private var restorationRevision = 0
+    @State private var restoreNotice: String?
 
     init() {
         AppDiagnostics.shared.start()
@@ -33,12 +37,37 @@ struct LegadoApp: App {
     var body: some Scene {
         WindowGroup {
             RootTabView()
+                .id(restorationRevision)
                 .environmentObject(sourceLibrary)
                 .environmentObject(bookLibrary)
                 .environmentObject(replaceRuleLibrary)
                 .environmentObject(readingActivity)
                 .environmentObject(rssLibrary)
                 .environmentObject(ruleSubscriptions)
+                .environmentObject(bookNotes)
+                .environment(\.backupRestoreHooks, restoreHooks)
+                .environment(\.backupRestoreDidComplete, { report in
+                    restorationRevision &+= 1
+                    let summary = "已恢复 \(report.restoredTables.count) 类数据、\(report.restoredFileCount) 个本地文件。"
+                    restoreNotice = ([summary] + report.warnings).joined(separator: "\n")
+                })
+                .alert("恢复完成", isPresented: Binding(
+                    get: { restoreNotice != nil },
+                    set: { if !$0 { restoreNotice = nil } }
+                )) {
+                    Button("知道了", role: .cancel) { restoreNotice = nil }
+                } message: {
+                    Text(restoreNotice ?? "")
+                }
+                .disabled(isRestoring)
+                .overlay {
+                    if isRestoring {
+                        ProgressView("正在恢复数据…")
+                            .padding()
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                            .accessibilityAddTraits(.updatesFrequently)
+                    }
+                }
                 .environment(\.openURL, OpenURLAction { url in
                     guard ["legado", "yuedu"].contains(url.scheme?.lowercased() ?? "") else { return .systemAction }
                     Task { await handleImport(url) }
@@ -46,6 +75,8 @@ struct LegadoApp: App {
                 })
                 .task {
                     await sourceLibrary.load()
+                    await bookNotes.loadAll()
+                    _ = OfflineDownloadCenter.shared
                     if let index = ProcessInfo.processInfo.arguments.firstIndex(of: "-uiAutomationImportURL"),
                        ProcessInfo.processInfo.arguments.indices.contains(index + 1),
                        let url = URL(string: ProcessInfo.processInfo.arguments[index + 1]) {
@@ -55,6 +86,27 @@ struct LegadoApp: App {
                         }
                     }
                     await bookLibrary.load()
+                    #if DEBUG
+                    if ProcessInfo.processInfo.arguments.contains("-uiAutomationLocalBookImport"),
+                       let text = ProcessInfo.processInfo.environment["LEGADO_UI_LOCAL_BOOK_TEXT"], !text.isEmpty {
+                        let url = FileManager.default.temporaryDirectory.appendingPathComponent("TXT-Paging.txt")
+                        // A book left behind by an earlier UI run can point at a
+                        // file the simulator has since removed, which would open
+                        // as 无法打开书籍; start from a clean entry.
+                        for stale in bookLibrary.books where stale.name.hasPrefix("TXT-Paging") {
+                            if let stored = URL(string: stale.bookUrl), stored.isFileURL {
+                                try? FileManager.default.removeItem(at: stored)
+                            }
+                            await bookLibrary.remove(bookURL: stale.bookUrl)
+                        }
+                        do {
+                            try Data(text.utf8).write(to: url, options: .atomic)
+                            await bookLibrary.importPickedLocalFiles([LocalBookImportFile(url: url)])
+                        } catch {
+                            bookLibrary.reportError(error)
+                        }
+                    }
+                    #endif
                     await replaceRuleLibrary.load()
                     await readingActivity.load()
                     await rssLibrary.load()
@@ -79,6 +131,39 @@ struct LegadoApp: App {
                     }
                 }
         }
+    }
+
+    private var restoreHooks: BackupRestoreHooks {
+        .init(prepareForRestore: {
+            isRestoring = true
+            BackupRuntimeState.beginRestore()
+            await OfflineDownloadCenter.shared.prepareForRestore()
+            await bookLibrary.prepareForRestore()
+            await sourceLibrary.prepareForRestore()
+            await replaceRuleLibrary.prepareForRestore()
+            await readingActivity.prepareForRestore()
+            await rssLibrary.prepareForRestore()
+            await ruleSubscriptions.prepareForRestore()
+            await bookNotes.prepareForRestore()
+        }, reloadAfterRestore: {
+            await sourceLibrary.reloadAfterRestore()
+            await bookLibrary.reloadAfterRestore()
+            await replaceRuleLibrary.reloadAfterRestore()
+            await readingActivity.reloadAfterRestore()
+            await rssLibrary.reloadAfterRestore()
+            await ruleSubscriptions.reloadAfterRestore()
+            await bookNotes.reloadAfterRestore()
+            let defaults = UserDefaults.standard
+            if let path = defaults.string(forKey: "textFont"), !path.isEmpty,
+               ReaderFontStore.font(at: path, size: 20, weight: 0) == nil {
+                defaults.set("", forKey: "textFont")
+            }
+            defaults.set(defaults.integer(forKey: "readerFontRevision") &+ 1, forKey: "readerFontRevision")
+        }, finishRestore: {
+            BackupRuntimeState.finishRestore()
+            await OfflineDownloadCenter.shared.finishRestore()
+            isRestoring = false
+        })
     }
 
     @MainActor

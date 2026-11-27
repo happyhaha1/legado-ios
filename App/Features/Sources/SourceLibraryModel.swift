@@ -82,6 +82,7 @@ final class SourceLibraryModel: ObservableObject {
     private let importTransport: any HTTPTransport
     private var saveTask: Task<Result<Void, Error>, Never>?
     private var saveGeneration = 0
+    private var loadGeneration = 0
     private var persistedSources: [BookSource] = []
 
     var groups: [String] {
@@ -108,18 +109,58 @@ final class SourceLibraryModel: ObservableObject {
     }
 
     func load() async {
-        guard sources.isEmpty else { return }
+        guard sources.isEmpty, !BackupRuntimeState.isRestoring else { return }
+        let generation = loadGeneration
         isWorking = true
         defer { isWorking = false }
         do {
-            sources = try await repository.load()
-            persistedSources = sources
+            let loaded = try await repository.load()
+            guard generation == loadGeneration else { return }
+            sources = loaded
+            persistedSources = loaded
         } catch {
-            notice = .init(kind: .error, title: "无法读取书源", detail: error.localizedDescription)
+            guard generation == loadGeneration else { return }
+            present(error, title: "无法读取书源")
+        }
+    }
+
+    /// Settles queued writes and invalidates in-flight loads and network imports
+    /// before the backup service replaces the database and JSON files.
+    func prepareForRestore() async {
+        loadGeneration &+= 1
+        // A settled save must not roll the visible rows back over restored data
+        // if it fails after the flag is set.
+        saveGeneration &+= 1
+        pendingImport = nil
+        if let saveTask { _ = await saveTask.value }
+        saveTask = nil
+        isWorking = false
+    }
+
+    /// Force-reloads every persisted row after a restore, ignoring the
+    /// "already loaded" guard so rows the backup removed disappear.
+    func reloadAfterRestore() async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        isWorking = true
+        defer { isWorking = false }
+        do {
+            let loaded = try await repository.load()
+            guard generation == loadGeneration else { return }
+            sources = loaded
+            persistedSources = loaded
+            pendingImport = nil
+            notice = nil
+        } catch {
+            guard generation == loadGeneration else { return }
+            sources = []
+            persistedSources = []
+            present(error, title: "无法读取书源")
         }
     }
 
     func importFiles(_ urls: [URL]) async {
+        let generation = loadGeneration
         isWorking = true
         defer { isWorking = false }
         var combined = sources
@@ -138,20 +179,23 @@ final class SourceLibraryModel: ObservableObject {
                 replaced += result.replaced
                 warnings += result.warnings.count
             }
+            guard generation == loadGeneration, !BackupRuntimeState.isRestoring else { return }
             try await saveSources(combined)
+            guard generation == loadGeneration else { return }
             notice = .init(
                 kind: .success,
                 title: "书源导入完成",
                 detail: "新增 \(inserted) 个，覆盖 \(replaced) 个，警告 \(warnings) 条"
             )
         } catch {
-            notice = .init(kind: .error, title: "书源导入失败", detail: error.localizedDescription)
+            present(error, title: "书源导入失败")
         }
     }
 
     func importText(_ text: String) async { await importRemoteURL(text) }
 
     func importRemoteURL(_ value: String) async {
+        let generation = loadGeneration
         isWorking = true
         defer { isWorking = false }
         do {
@@ -160,9 +204,14 @@ final class SourceLibraryModel: ObservableObject {
             guard batch.invalidItems.isEmpty else {
                 throw BookSourceImportError.invalidSources(batch.invalidItems.flatMap(\.issues))
             }
-            try await applyImport(JSONEncoder().encode(batch.sources), successTitle: "书源导入完成")
+            guard generation == loadGeneration, !BackupRuntimeState.isRestoring else { return }
+            try await applyImport(
+                JSONEncoder().encode(batch.sources),
+                successTitle: "书源导入完成",
+                generation: generation
+            )
         } catch {
-            notice = .init(kind: .error, title: "书源导入失败", detail: error.localizedDescription)
+            present(error, title: "书源导入失败")
         }
     }
 
@@ -185,9 +234,13 @@ final class SourceLibraryModel: ObservableObject {
     }
 
     func applySilentSubscription(_ data: Data) async throws {
+        let epoch = BackupRuntimeState.generation
         let incoming = try await Task.detached(priority: .userInitiated) { [importer] in
             try importer.decode(data)
         }.value
+        guard epoch == BackupRuntimeState.generation, !BackupRuntimeState.isRestoring else {
+            throw BackupRestoreInProgressError()
+        }
         var updated = sources
         for var source in incoming {
             if let index = updated.firstIndex(where: { $0.bookSourceUrl == source.bookSourceUrl }) {
@@ -204,6 +257,7 @@ final class SourceLibraryModel: ObservableObject {
     }
 
     func previewPickedFiles(_ files: [SourceImportFile]) async {
+        let generation = loadGeneration
         isWorking = true
         defer { isWorking = false }
         do {
@@ -220,9 +274,9 @@ final class SourceLibraryModel: ObservableObject {
                     incoming[source.id] = source
                 }
             }
-            stage(Array(incoming.values), invalidItems: invalidItems)
+            stage(Array(incoming.values), invalidItems: invalidItems, generation: generation)
         } catch {
-            notice = .init(kind: .error, title: "书源导入失败", detail: error.localizedDescription)
+            present(error, title: "书源导入失败")
         }
     }
 
@@ -231,14 +285,15 @@ final class SourceLibraryModel: ObservableObject {
     func previewRemoteURL(_ value: String) async { await previewInput(value) }
 
     func previewInput(_ value: String) async {
+        let generation = loadGeneration
         isWorking = true
         defer { isWorking = false }
         do {
             var budget = 100
             let batch = try await resolveImport(value, depth: 0, visited: [], budget: &budget)
-            stage(batch.sources, invalidItems: batch.invalidItems)
+            stage(batch.sources, invalidItems: batch.invalidItems, generation: generation)
         } catch {
-            notice = .init(kind: .error, title: "书源导入失败", detail: error.localizedDescription)
+            present(error, title: "书源导入失败")
         }
     }
 
@@ -353,7 +408,7 @@ final class SourceLibraryModel: ObservableObject {
                 detail: "新增 \(inserted) 个，更新 \(replaced) 个"
             )
         } catch {
-            notice = .init(kind: .error, title: "保存失败", detail: error.localizedDescription)
+            present(error, title: "保存失败")
             return
         }
     }
@@ -450,16 +505,18 @@ final class SourceLibraryModel: ObservableObject {
             }
             return true
         } catch {
-            notice = .init(kind: .error, title: "保存失败", detail: error.localizedDescription)
+            present(error, title: "保存失败")
             return false
         }
     }
 
-    private func applyImport(_ data: Data, successTitle: String) async throws {
+    private func applyImport(_ data: Data, successTitle: String, generation: Int) async throws {
         let result = try await Task.detached(priority: .userInitiated) { [importer, existing = sources] in
             try importer.prepare(data: data, existing: existing, duplicatePolicy: .replace)
         }.value
+        guard generation == loadGeneration, !BackupRuntimeState.isRestoring else { return }
         try await saveSources(result.sources)
+        guard generation == loadGeneration else { return }
         notice = .init(
             kind: .success,
             title: successTitle,
@@ -468,6 +525,7 @@ final class SourceLibraryModel: ObservableObject {
     }
 
     private func saveSources(_ updated: [BookSource]) async throws {
+        guard !BackupRuntimeState.isRestoring else { throw BackupRestoreInProgressError() }
         sources = updated
         saveGeneration &+= 1
         let generation = saveGeneration
@@ -499,13 +557,22 @@ final class SourceLibraryModel: ObservableObject {
 
     private func stage(
         _ incoming: [BookSource],
-        invalidItems: [PendingImport.InvalidItem] = []
+        invalidItems: [PendingImport.InvalidItem] = [],
+        generation: Int
     ) {
+        guard generation == loadGeneration, !BackupRuntimeState.isRestoring else { return }
         let existingByID = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0) })
         let unique = incoming.reduce(into: [String: BookSource]()) { $0[$1.id] = $1 }
         pendingImport = .init(items: Array(unique.values)
             .sorted { $0.bookSourceName.localizedStandardCompare($1.bookSourceName) == .orderedAscending }
             .map { .init(source: $0, existing: existingByID[$0.id]) },
             invalidItems: invalidItems)
+    }
+
+    /// Restore rejections are not user-visible failures: the backup screen owns
+    /// the UI while the stores are replaced.
+    private func present(_ error: Error, title: String) {
+        guard !(error is BackupRestoreInProgressError) else { return }
+        notice = .init(kind: .error, title: title, detail: error.localizedDescription)
     }
 }

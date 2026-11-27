@@ -20,15 +20,61 @@ final class RuleSubscriptionModel: ObservableObject {
         self.transport = transport
     }
     func load() async {
+        guard !BackupRuntimeState.isRestoring else { return }
         guard let repository else { errorMessage = "无法打开规则订阅数据库"; return }
         let generation = saveGeneration
+        let epoch = BackupRuntimeState.generation
         do {
             let loaded = try await repository.loadRuleSubs().sorted { $0.customOrder < $1.customOrder }
-            guard generation == saveGeneration, saveTask == nil else { return }
+            guard generation == saveGeneration, saveTask == nil,
+                  epoch == BackupRuntimeState.generation else { return }
             values = loaded
             persistedValues = loaded
+        } catch {
+            present(error, title: error.localizedDescription)
         }
-        catch { errorMessage = error.localizedDescription }
+    }
+
+    /// Settles queued writes and cancels automatic updates before the backup
+    /// service replaces the database and JSON files.
+    func prepareForRestore() async {
+        // A settled save must not roll the visible rows back over restored data
+        // if it fails after the flag is set.
+        saveGeneration &+= 1
+        pendingIDs.removeAll()
+        if let saveTask { _ = await saveTask.value }
+        saveTask = nil
+    }
+
+    /// Force-reloads every persisted subscription after a restore so rows the
+    /// backup removed disappear even though the list was already populated.
+    func reloadAfterRestore() async {
+        guard let repository else { errorMessage = "无法打开规则订阅数据库"; return }
+        let generation = saveGeneration
+        let epoch = BackupRuntimeState.generation
+        do {
+            let loaded = try await repository.loadRuleSubs().sorted { $0.customOrder < $1.customOrder }
+            guard generation == saveGeneration,
+                  epoch == BackupRuntimeState.generation else { return }
+            values = loaded
+            persistedValues = loaded
+            pendingIDs.formIntersection(Set(loaded.map(\.id)))
+            errorMessage = nil
+        } catch {
+            guard generation == saveGeneration,
+                  epoch == BackupRuntimeState.generation else { return }
+            values = []
+            persistedValues = []
+            pendingIDs.removeAll()
+            present(error, title: error.localizedDescription)
+        }
+    }
+
+    /// Restore rejections are not user-visible failures: the backup screen owns
+    /// the UI while the stores are replaced.
+    private func present(_ error: Error, title: String) {
+        guard !(error is BackupRestoreInProgressError) else { return }
+        errorMessage = title
     }
     func save(_ value: RuleSub) async -> Bool {
         guard !value.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { errorMessage = "URL不能为空"; return false }
@@ -45,7 +91,8 @@ final class RuleSubscriptionModel: ObservableObject {
         _ = await persist(updated)
     }
     func checkAutomaticUpdates(bookSources: SourceLibraryModel, rssSources: RSSLibraryModel, replaceRules: ReplaceRuleLibraryModel) async {
-        guard !isCheckingUpdates else { return }
+        let epoch = BackupRuntimeState.generation
+        guard !isCheckingUpdates, !BackupRuntimeState.isRestoring else { return }
         isCheckingUpdates = true
         defer { isCheckingUpdates = false }
         let now = Int64(Date().timeIntervalSince1970 * 1_000)
@@ -54,6 +101,7 @@ final class RuleSubscriptionModel: ObservableObject {
         // Resolve each ID again instead of retaining indexes across suspension.
         for id in ids {
             guard !Task.isCancelled else { return }
+            guard epoch == BackupRuntimeState.generation, !BackupRuntimeState.isRestoring else { return }
             guard let index = values.firstIndex(where: { $0.id == id }),
                   values[index].autoUpdate,
                   values[index].update <= now else { continue }
@@ -67,6 +115,7 @@ final class RuleSubscriptionModel: ObservableObject {
                 let data = try await fetch(subscription.url)
                 try Task.checkCancellation()
                 guard values.contains(subscription) else { continue }
+                guard epoch == BackupRuntimeState.generation, !BackupRuntimeState.isRestoring else { return }
                 if subscription.silentUpdate {
                     switch try resolvedType(subscription.type, data: data) {
                     case 1: try await rssSources.applySilentSubscription(data)
@@ -74,11 +123,14 @@ final class RuleSubscriptionModel: ObservableObject {
                     default: try await bookSources.applySilentSubscription(data)
                     }
                 } else if try hasUpdates(data, type: subscription.type, bookSources: bookSources, rssSources: rssSources, replaceRules: replaceRules) {
+                    guard epoch == BackupRuntimeState.generation else { return }
                     pendingIDs.insert(subscription.id)
                 }
             } catch is CancellationError {
                 return
-            } catch { errorMessage = "\(subscription.name.isEmpty ? subscription.url : subscription.name)：\(error.localizedDescription)" }
+            } catch {
+                present(error, title: "\(subscription.name.isEmpty ? subscription.url : subscription.name)：\(error.localizedDescription)")
+            }
         }
     }
     func clearPending(_ id: Int64) { pendingIDs.remove(id) }
@@ -134,6 +186,7 @@ final class RuleSubscriptionModel: ObservableObject {
     }
     private func persist(_ updated: [RuleSub]) async -> Bool {
         guard let repository else { errorMessage = "无法打开规则订阅数据库"; return false }
+        guard !BackupRuntimeState.isRestoring else { return false }
         values = updated.sorted { $0.customOrder < $1.customOrder }
         saveGeneration &+= 1
         let generation = saveGeneration
@@ -147,7 +200,7 @@ final class RuleSubscriptionModel: ObservableObject {
             } catch {
                 if let self {
                     if saveGeneration == generation { values = persistedValues.sorted { $0.customOrder < $1.customOrder } }
-                    errorMessage = error.localizedDescription
+                    present(error, title: error.localizedDescription)
                 }
                 return false
             }

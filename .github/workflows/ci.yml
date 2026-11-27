@@ -1,0 +1,154 @@
+name: CI
+
+# Build requirement: App/Features/Reader/ReaderSupport.swift uses iOS 27.1 SDK
+# symbols unconditionally, so every job needs an Xcode whose iPhoneSimulator SDK
+# is 27.1+ (27.2 preferred). scripts/ci-select-xcode.sh validates that and fails
+# with an actionable message otherwise. A hosted macos-latest image that still
+# lacks such an Xcode will stop at "Select Xcode" by design; the pipeline then
+# needs a runner image or self-hosted machine that provides it.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core-regression:
+    name: Core and model regression
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: |
+          dev="$(scripts/ci-select-xcode.sh)"
+          echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$dev" xcodebuild -version
+      - name: Restore SwiftPM cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build
+            DerivedData/SourcePackages
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('Package.resolved', 'Package.swift', 'Legado.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-
+      # Repository-level consistency: the resource JSON that the rule engine
+      # parses, the project file every build depends on, and the existing helper
+      # script tests under scripts/tests.
+      - name: Check project and resource files
+        run: |
+          plutil -lint Legado.xcodeproj/project.pbxproj
+          python3 -m json.tool App/Resources/txtTocRule.json > /dev/null
+          python3 -m json.tool App/Resources/httpTTS.json > /dev/null
+      - name: Run helper script tests
+        run: python3 -m unittest discover -s scripts/tests -v
+      # LegadoCore plus the App model targets are the only SwiftPM targets, and
+      # every real-network test is opt-in through environment variables, so this
+      # runs the whole deterministic core/model regression without remote books.
+      - name: Run Swift package tests
+        env:
+          XDG_CACHE_HOME: ${{ github.workspace }}/.build/cache
+          CLANG_MODULE_CACHE_PATH: ${{ github.workspace }}/.build/cache/clang
+          SWIFTPM_MODULECACHE_OVERRIDE: ${{ github.workspace }}/.build/cache/clang
+        run: swift test --disable-sandbox
+
+  simulator-compile:
+    name: Simulator build of app and test bundles
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: |
+          dev="$(scripts/ci-select-xcode.sh)"
+          echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$dev" xcodebuild -version
+      - name: Restore resolved packages
+        uses: actions/cache@v4
+        with:
+          path: DerivedData/SourcePackages
+          key: xcode-packages-${{ runner.os }}-${{ hashFiles('Legado.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Legado.xcodeproj/project.pbxproj') }}
+          restore-keys: |
+            xcode-packages-${{ runner.os }}-
+      - name: Resolve packages
+        run: >-
+          xcodebuild -resolvePackageDependencies
+          -project Legado.xcodeproj
+          -scheme LegadoReaderUITests
+          -clonedSourcePackagesDirPath DerivedData/SourcePackages
+      - name: Build app for a generic simulator
+        run: >-
+          xcodebuild -project Legado.xcodeproj -scheme Legado
+          -destination 'generic/platform=iOS Simulator'
+          -derivedDataPath DerivedData
+          -clonedSourcePackagesDirPath DerivedData/SourcePackages
+          -disableAutomaticPackageResolution
+          CODE_SIGNING_ALLOWED=NO
+          build
+      # The reader UI and unit test bundles have no SwiftPM targets; compiling
+      # them here keeps test-source breakage out of the UI job.
+      - name: Compile UI test bundle
+        run: >-
+          xcodebuild -project Legado.xcodeproj -scheme LegadoReaderUITests
+          -destination 'generic/platform=iOS Simulator'
+          -derivedDataPath DerivedData
+          -clonedSourcePackagesDirPath DerivedData/SourcePackages
+          -disableAutomaticPackageResolution
+          CODE_SIGNING_ALLOWED=NO
+          build-for-testing
+      - name: Compile reader unit test bundle
+        run: >-
+          xcodebuild -project Legado.xcodeproj -scheme LegadoReaderTests
+          -destination 'generic/platform=iOS Simulator'
+          -derivedDataPath DerivedData
+          -clonedSourcePackagesDirPath DerivedData/SourcePackages
+          -disableAutomaticPackageResolution
+          CODE_SIGNING_ALLOWED=NO
+          build-for-testing
+
+  critical-ui:
+    name: Critical UI regression
+    needs: simulator-compile
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: |
+          dev="$(scripts/ci-select-xcode.sh)"
+          echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$dev" xcodebuild -version
+      - name: Restore resolved packages
+        uses: actions/cache@v4
+        with:
+          path: DerivedData/SourcePackages
+          key: xcode-packages-${{ runner.os }}-${{ hashFiles('Legado.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Legado.xcodeproj/project.pbxproj') }}
+          restore-keys: |
+            xcode-packages-${{ runner.os }}-
+      - name: Boot simulator
+        id: simulator
+        run: echo "udid=$(scripts/ci-boot-simulator.sh)" >> "$GITHUB_OUTPUT"
+      # scripts/ci-ui-tests.sh starts the loopback fixture servers on
+      # 127.0.0.1:18763 / 18764, always stops them again, and never contacts a
+      # remote book source.
+      - name: Run critical UI suites
+        run: scripts/ci-ui-tests.sh "${{ steps.simulator.outputs.udid }}"
+      - name: Upload UI failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-failure-${{ github.run_id }}
+          path: |
+            .ci/results
+            .ci/logs
+          if-no-files-found: ignore
+          retention-days: 7

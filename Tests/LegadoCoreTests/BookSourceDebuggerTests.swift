@@ -12,6 +12,13 @@ private struct DebuggerMockTransport: HTTPTransport {
     }
 }
 
+private struct HangingTransport: HTTPTransport {
+    func data(for request: URLRequest) async throws -> HTTPResponse {
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+        throw URLError(.timedOut)
+    }
+}
+
 struct BookSourceDebuggerTests {
     @Test func runsSearchDetailTocAndContentInOrder() async throws {
         let pages = [
@@ -44,7 +51,10 @@ struct BookSourceDebuggerTests {
         #expect(report.sampleBookName == "调试之书")
         #expect(report.sampleChapterTitle == "第一章")
         #expect(report.contentPreview == "调试正文成功")
+        #expect(report.contentCharacterCount == "调试正文成功".count)
+        #expect(report.elapsedMilliseconds >= 0)
         #expect(report.passed)
+        #expect(report.firstFailureCategory == nil)
     }
 
     @Test func reportsConfigurationAndSkipsAfterEmptySearch() async {
@@ -57,8 +67,47 @@ struct BookSourceDebuggerTests {
             .run(source: source, keyword: "none")
 
         #expect(report.steps.first?.status == .failed)
-        #expect(report.steps.first(where: { $0.stage == .search })?.status == .failed)
+        let search = report.steps.first(where: { $0.stage == .search })
+        #expect(search?.status == .failed)
+        #expect(search?.diagnosticCategory == .empty)
+        #expect(search?.diagnostics.first?.code == "search.empty")
+        #expect(report.steps.first?.diagnosticCategory == .configuration)
         #expect(report.steps.first(where: { $0.stage == .detail })?.status == .skipped)
         #expect(!report.passed)
+    }
+
+    @Test func cancellationSkipsRemainingStages() async throws {
+        let source: BookSource = {
+            var source = BookSource(bookSourceUrl: "https://debug.example.test", bookSourceName: "取消源")
+            source.searchUrl = "/search?q={{key}}"
+            source.ruleSearch = .init(bookList: "$.books", name: "$.name", bookUrl: "$.url")
+            var info = BookInfoRule()
+            info.name = "@CSS:h1@text"
+            source.ruleBookInfo = info
+            var toc = TocRule()
+            toc.chapterList = "@CSS:li.chapter"
+            source.ruleToc = toc
+            var content = ContentRule()
+            content.content = "@CSS:article@text"
+            source.ruleContent = content
+            return source
+        }()
+
+        let task = Task {
+            await BookSourceDebugger(transport: HangingTransport()).run(source: source, keyword: "demo")
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        task.cancel()
+        let report = await task.value
+
+        #expect(report.steps.map(\.stage) == SourceDebugStage.allCases)
+        #expect(report.cancelled)
+        #expect(report.firstFailureCategory == .cancelled)
+        #expect(report.steps.first(where: { $0.stage == .configuration })?.status == .passed)
+        #expect(report.steps.last?.status == .skipped)
+        #expect(report.steps.last?.diagnosticCategory == .cancelled)
+        #expect(report.steps.contains { $0.diagnosticCategory == .cancelled })
+        #expect(!report.passed)
+        #expect(report.elapsedMilliseconds >= 0)
     }
 }

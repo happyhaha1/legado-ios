@@ -4,6 +4,8 @@ struct BookDetailView: View {
     @EnvironmentObject private var library: BookLibraryModel
     @EnvironmentObject private var sourceLibrary: SourceLibraryModel
     @EnvironmentObject private var replaceRules: ReplaceRuleLibraryModel
+    @EnvironmentObject private var notes: BookNotesModel
+    @ObservedObject private var downloads = OfflineDownloadCenter.shared
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @StateObject private var model: BookDetailViewModel
     @State private var showsSourceSwitch = false
@@ -38,7 +40,7 @@ struct BookDetailView: View {
                     Divider()
                 }
                 chapterCard
-                if model.isCaching || model.cacheCompleted > 0 { cacheProgressCard }
+                if let task = downloads.task(for: model.book.bookUrl) { cacheProgressCard(task) }
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 30)
@@ -56,6 +58,11 @@ struct BookDetailView: View {
                         Task { await saveCurrentBook() }
                     }
                     Button("刷新", systemImage: "arrow.clockwise") { refreshDirectory() }
+                    NavigationLink {
+                        BookNotesView(model: notes, book: model.book)
+                    } label: {
+                        Label("书籍备注", systemImage: "note.text")
+                    }
                     if model.source.loginUrl?.isEmpty == false {
                         NavigationLink {
                             SourceLoginView(source: model.source)
@@ -66,14 +73,15 @@ struct BookDetailView: View {
                     ReadingShareLink(item: model.book.bookUrl) {
                         Label("分享", systemImage: "square.and.arrow.up")
                     }
-                    Divider()
-                    Button("缓存接下来 10 章", systemImage: "arrow.down.circle") { model.cacheNextTen() }
-                        .disabled(model.chapters.isEmpty || model.isCaching)
-                    Button("缓存剩余章节", systemImage: "square.and.arrow.down.on.square") { model.cacheRemaining() }
-                        .disabled(model.chapters.isEmpty || model.isCaching)
-                    if model.isCaching {
+                    if model.book.origin != "local" {
                         Divider()
-                        Button("停止缓存", systemImage: "stop.circle", role: .destructive) { model.cancelCaching() }
+                        Button("缓存接下来 10 章", systemImage: "arrow.down.circle") { enqueueDownload(limit: 10) }
+                            .disabled(model.chapters.isEmpty || downloads.task(for: model.book.bookUrl)?.isRunning == true)
+                        Button("缓存剩余章节", systemImage: "square.and.arrow.down.on.square") { enqueueDownload(limit: nil) }
+                            .disabled(model.chapters.isEmpty || downloads.task(for: model.book.bookUrl)?.isRunning == true)
+                    }
+                    NavigationLink { OfflineDownloadView() } label: {
+                        Label("离线下载", systemImage: "arrow.down.circle")
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -142,23 +150,43 @@ struct BookDetailView: View {
         }
     }
 
-    private var cacheProgressCard: some View {
+    private func cacheProgressCard(_ task: OfflineDownloadTask) -> some View {
         ReadingCard {
             VStack(alignment: .leading, spacing: 10) {
+                Label(task.statusDescription, systemImage: "arrow.down.circle")
+                    .font(.headline)
                 HStack {
-                    Label(model.isCaching ? "正在缓存章节" : "章节缓存完成", systemImage: model.isCaching ? "arrow.down.circle.fill" : "checkmark.circle.fill")
-                        .font(.headline)
+                    Text("\(task.cachedCount)/\(task.totalCount) 章")
                     Spacer()
-                    Text("\(model.cacheCompleted)/\(model.cacheTotal)")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Text(task.formattedBytes)
                 }
-                ProgressView(value: Double(model.cacheCompleted), total: Double(max(model.cacheTotal, 1)))
-                    .tint(ReadingTheme.accent)
-                if model.isCaching {
-                    Button("停止缓存", role: .destructive) { model.cancelCaching() }
-                        .font(.subheadline)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                ProgressView(value: task.progress).tint(ReadingTheme.accent)
+                if let failure = task.firstFailureMessage {
+                    Text(failure).font(.caption).foregroundStyle(.red)
                 }
+                HStack {
+                    if task.isRunning {
+                        Button("暂停") { Task { await downloads.pause(model.book.bookUrl) } }
+                    } else if task.isPaused {
+                        Button("继续") { Task { await downloads.resume(model.book.bookUrl) } }
+                    }
+                    if task.failedCount > 0 {
+                        Button("重试失败章节") { Task { await downloads.retryFailed(model.book.bookUrl) } }
+                    }
+                    Button("取消任务", role: .destructive) { Task { await downloads.cancel(model.book.bookUrl) } }
+                }
+                .font(.subheadline)
+                .buttonStyle(.bordered)
             }
+        }
+    }
+
+    private func enqueueDownload(limit: Int?) {
+        Task {
+            await downloads.enqueue(book: model.book, source: model.source, chapters: model.chapters,
+                                    startIndex: model.book.durChapterIndex, limit: limit)
         }
     }
 

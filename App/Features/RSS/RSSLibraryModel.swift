@@ -43,6 +43,7 @@ final class RSSLibraryModel: ObservableObject {
     private var articleRequestID = UUID()
     private var loadingMoreRequestID: UUID?
     private var activeOperations = 0
+    private var loadGeneration = 0
 
     init(database: LegadoDatabase, service: RSSService = .init()) {
         databaseResult = .success(database)
@@ -62,12 +63,68 @@ final class RSSLibraryModel: ObservableObject {
     }
 
     func load() async {
+        guard !BackupRuntimeState.isRestoring else { return }
+        let generation = loadGeneration
         do {
             async let loadedSources = sourceRepository.all()
             async let loadedStars = starRepository.all()
             async let loadedRecords = recordRepository.all()
-            (sources, stars, records) = try await (loadedSources, loadedStars, loadedRecords)
-        } catch { errorMessage = error.localizedDescription }
+            let value = try await (loadedSources, loadedStars, loadedRecords)
+            guard generation == loadGeneration else { return }
+            (sources, stars, records) = value
+        } catch { present(error) }
+    }
+
+    /// Cancels in-flight feed requests and drops cached articles before the
+    /// backup service replaces the database, so their results cannot be written
+    /// over restored subscriptions.
+    func prepareForRestore() async {
+        loadGeneration &+= 1
+        articleRequestID = UUID()
+        loadingMoreRequestID = nil
+        activeFeed = nil
+        nextURL = nil
+        page = 1
+        order = 0
+        articles = []
+        pendingImport = nil
+    }
+
+    /// Force-reloads subscriptions, stars and read records after a restore so
+    /// rows the backup removed disappear even though the lists were populated.
+    func reloadAfterRestore() async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        articleRequestID = UUID()
+        loadingMoreRequestID = nil
+        activeFeed = nil
+        nextURL = nil
+        page = 1
+        order = 0
+        articles = []
+        pendingImport = nil
+        do {
+            async let loadedSources = sourceRepository.all()
+            async let loadedStars = starRepository.all()
+            async let loadedRecords = recordRepository.all()
+            let value = try await (loadedSources, loadedStars, loadedRecords)
+            guard generation == loadGeneration else { return }
+            (sources, stars, records) = value
+            errorMessage = nil
+        } catch {
+            guard generation == loadGeneration else { return }
+            sources = []
+            stars = []
+            records = []
+            present(error)
+        }
+    }
+
+    /// Restore rejections are not user-visible failures: the backup screen owns
+    /// the UI while the stores are replaced.
+    private func present(_ error: Error) {
+        guard !(error is BackupRestoreInProgressError) else { return }
+        errorMessage = error.localizedDescription
     }
 
     func importFiles(_ urls: [URL]) async -> Bool {
@@ -98,6 +155,8 @@ final class RSSLibraryModel: ObservableObject {
     }
 
     func applySilentSubscription(_ data: Data) async throws {
+        guard !BackupRuntimeState.isRestoring else { throw BackupRestoreInProgressError() }
+        let epoch = BackupRuntimeState.generation
         let incoming = try importer.decode(data).sources
         let updates = incoming.filter { source in
             guard let old = sources.first(where: { $0.sourceUrl == source.sourceUrl }) else { return true }
@@ -106,10 +165,12 @@ final class RSSLibraryModel: ObservableObject {
         guard !updates.isEmpty else { return }
         let updated = try importer.merge(updates, into: sources, options: .init())
         try await sourceRepository.save(updated)
+        guard epoch == BackupRuntimeState.generation else { throw BackupRestoreInProgressError() }
         sources = try await sourceRepository.all()
     }
 
     func confirmImport(selectedURLs: Set<String>, options: RSSSourceImportOptions = .init()) async -> Bool {
+        guard !BackupRuntimeState.isRestoring else { return false }
         guard let preview = pendingImport else { errorMessage = "没有待确认的订阅源"; return false }
         let selected = preview.sources.filter { selectedURLs.contains($0.sourceUrl) }
         guard !selected.isEmpty else { pendingImport = nil; return true }
@@ -188,6 +249,7 @@ final class RSSLibraryModel: ObservableObject {
         let name = value.sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
         let url = value.sourceUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !url.isEmpty else { errorMessage = "订阅名称和URL不能为空"; return false }
+        guard !BackupRuntimeState.isRestoring else { return false }
         do {
             var source = value; source.sourceName = name; source.sourceUrl = url
             let original = originalURL.flatMap { key in sources.first { $0.sourceUrl == key } }
@@ -209,10 +271,12 @@ final class RSSLibraryModel: ObservableObject {
     }
 
     func refresh(_ source: RssSource, sortName: String? = nil, sortURL: String? = nil, key: String? = nil) async {
+        guard !BackupRuntimeState.isRestoring else { return }
         let name = sortName ?? source.sourceName
         let url = sortURL ?? source.sortUrl?.nilIfBlank ?? source.sourceUrl
         let feed = Feed(origin: source.sourceUrl, sort: name, key: key)
         let requestID = UUID()
+        let epoch = BackupRuntimeState.generation
         articleRequestID = requestID
         loadingMoreRequestID = nil
         if activeFeed != feed {
@@ -221,9 +285,9 @@ final class RSSLibraryModel: ObservableObject {
             page = 1
         }
         activeFeed = feed
-        await perform(isCurrent: { self.articleRequestID == requestID }) {
+        await perform(isCurrent: { self.articleRequestID == requestID && epoch == BackupRuntimeState.generation }) {
             let report = try await self.service.articles(sortName: name, sortURL: url, source: source, page: 1, key: key)
-            guard self.articleRequestID == requestID else { return }
+            guard self.articleRequestID == requestID, epoch == BackupRuntimeState.generation else { return }
             var nextOrder = Int64(Date().timeIntervalSince1970 * 1_000)
             var values = report.result.articles
             for index in values.indices { values[index].order = nextOrder; nextOrder -= 1 }
@@ -242,7 +306,7 @@ final class RSSLibraryModel: ObservableObject {
                 }
                 articles = try await self.articleRepository.articles(origin: source.sourceUrl, sort: name)
             }
-            guard self.articleRequestID == requestID else { return }
+            guard self.articleRequestID == requestID, epoch == BackupRuntimeState.generation else { return }
             self.page = 1
             self.order = nextOrder
             self.nextURL = report.result.nextURL
@@ -253,21 +317,23 @@ final class RSSLibraryModel: ObservableObject {
     func loadMore(_ source: RssSource, sortName: String? = nil, key: String? = nil) async {
         let name = sortName ?? source.sourceName
         guard activeFeed == Feed(origin: source.sourceUrl, sort: name, key: key),
+              !BackupRuntimeState.isRestoring,
               loadingMoreRequestID == nil, let nextURL, !nextURL.isEmpty else { return }
         let requestID = articleRequestID
+        let epoch = BackupRuntimeState.generation
         loadingMoreRequestID = requestID
         defer { if loadingMoreRequestID == requestID { loadingMoreRequestID = nil } }
         let nextPage = page + 1
-        await perform(isCurrent: { self.articleRequestID == requestID }) {
+        await perform(isCurrent: { self.articleRequestID == requestID && epoch == BackupRuntimeState.generation }) {
             let report = try await self.service.articles(sortName: name, sortURL: nextURL, source: source, page: nextPage, key: key)
-            guard self.articleRequestID == requestID else { return }
+            guard self.articleRequestID == requestID, epoch == BackupRuntimeState.generation else { return }
             var nextOrder = self.order
             var values = report.result.articles
             for index in values.indices { values[index].order = nextOrder; nextOrder -= 1 }
             let articles: [RssArticle]
             if key != nil {
                 let records = try await self.recordRepository.all()
-                guard self.articleRequestID == requestID else { return }
+                guard self.articleRequestID == requestID, epoch == BackupRuntimeState.generation else { return }
                 let readLinks = Set(records.map(\.record))
                 for index in values.indices { values[index].read = readLinks.contains(values[index].link) }
                 var seen = Set(self.articles.map(\.id))
@@ -276,7 +342,7 @@ final class RSSLibraryModel: ObservableObject {
                 try await self.articleRepository.append(values)
                 articles = try await self.articleRepository.articles(origin: source.sourceUrl, sort: name)
             }
-            guard self.articleRequestID == requestID else { return }
+            guard self.articleRequestID == requestID, epoch == BackupRuntimeState.generation else { return }
             self.page = nextPage
             self.order = nextOrder
             self.nextURL = report.result.nextURL
@@ -285,6 +351,7 @@ final class RSSLibraryModel: ObservableObject {
     }
 
     func read(_ article: RssArticle) async {
+        guard !BackupRuntimeState.isRestoring else { return }
         do {
             try await recordRepository.insertIgnoringExisting(article.record())
             records = try await recordRepository.all()
@@ -300,12 +367,16 @@ final class RSSLibraryModel: ObservableObject {
         guard let rule = source.ruleContent?.nilIfBlank else {
             return policy.mode(article: article, source: source)
         }
+        let epoch = BackupRuntimeState.generation
         do {
             let fetched = try await service.contentDetailed(article: article, rule: rule, source: source)
             let content = fetched.content
             var updated = fetched.article
             if article.type == 0 {
                 updated.description = content
+                guard epoch == BackupRuntimeState.generation, !BackupRuntimeState.isRestoring else {
+                    return .html(content: content, baseURL: source.loadWithBaseUrl ? fetched.finalURL : nil)
+                }
                 // Scripts can adjust their working URL and source context, but
                 // a content refresh updates the entry the user opened. It must
                 // not move primary keys or overwrite another cached article.
@@ -331,6 +402,7 @@ final class RSSLibraryModel: ObservableObject {
         }
     }
     func toggleStar(_ article: RssArticle) async {
+        guard !BackupRuntimeState.isRestoring else { return }
         do {
             if try await starRepository.star(origin: article.origin, link: article.link) != nil {
                 try await starRepository.remove(origin: article.origin, link: article.link)
@@ -341,21 +413,25 @@ final class RSSLibraryModel: ObservableObject {
     func isStarred(_ article: RssArticle) -> Bool { stars.contains { $0.origin == article.origin && $0.link == article.link } }
 
     func removeStar(_ value: RssStar) async {
+        guard !BackupRuntimeState.isRestoring else { return }
         do { try await starRepository.remove(origin: value.origin, link: value.link); stars = try await starRepository.all() }
         catch { errorMessage = error.localizedDescription }
     }
 
     func saveStar(_ value: RssStar) async {
+        guard !BackupRuntimeState.isRestoring else { return }
         do { try await starRepository.save(value); stars = try await starRepository.all() }
         catch { errorMessage = error.localizedDescription }
     }
 
     func clearStars() async {
+        guard !BackupRuntimeState.isRestoring else { return }
         do { try await starRepository.clear(); stars = [] }
         catch { errorMessage = error.localizedDescription }
     }
 
     func clearRecords() async {
+        guard !BackupRuntimeState.isRestoring else { return }
         do { try await recordRepository.clear(); records = [] }
         catch { errorMessage = error.localizedDescription }
     }
@@ -384,17 +460,20 @@ final class RSSLibraryModel: ObservableObject {
         return sources
     }
     private func stageImport(_ operation: () async throws -> [RssSource]) async -> Bool {
+        guard !BackupRuntimeState.isRestoring else { return false }
+        let epoch = BackupRuntimeState.generation
         activeOperations += 1
         isWorking = true
         defer { activeOperations -= 1; isWorking = activeOperations > 0 }
         do {
             let incoming = normalized(try await operation())
+            guard epoch == BackupRuntimeState.generation, !BackupRuntimeState.isRestoring else { return false }
             guard !incoming.isEmpty else { throw RSSSourceImportError.invalidSource }
             pendingImport = .init(sources: incoming)
             errorMessage = nil
             return true
         } catch {
-            errorMessage = error.localizedDescription
+            present(error)
             return false
         }
     }
@@ -412,17 +491,18 @@ final class RSSLibraryModel: ObservableObject {
         return order.compactMap { values[$0] }
     }
     private func persist(_ values: [RssSource]) async {
+        guard !BackupRuntimeState.isRestoring else { return }
         do {
             try await sourceRepository.save(values)
             sources = try await sourceRepository.all()
             errorMessage = nil
-        } catch { errorMessage = error.localizedDescription }
+        } catch { present(error) }
     }
     private func perform(isCurrent: () -> Bool = { true }, _ operation: () async throws -> Void) async {
         activeOperations += 1
         isWorking = true
         defer { activeOperations -= 1; isWorking = activeOperations > 0 }
-        do { try await operation() } catch { if isCurrent() { errorMessage = error.localizedDescription } }
+        do { try await operation() } catch { if isCurrent() { present(error) } }
     }
 }
 

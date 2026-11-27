@@ -38,9 +38,15 @@ final class ReaderCurlAnimation {
     ///     inside the bend, the shadow's ground) and behind the layer while it initializes.
     ///   - grabY: how far down the leaf the turn is held, 0 at the top and 1 at the bottom; the
     ///     corner of that side leads.
+    ///   - key: the prepared page key, so an idle prewarm's atlases are reused; nil when the turn
+    ///     could not be prepared (a chapter move captures its own snapshots).
+    ///   - recording: what the caller measured while preparing; nil for a turn that could not be
+    ///     prepared ahead of time.
     ///   - completion: called exactly once, when the new page is fully in place.
     static func animate(in surface: UIView, from: UIImage, to: UIImage, spreadGap: CGFloat?,
                         forward: Bool, paper: UIColor, grabY: CGFloat = 0.65,
+                        key: ReaderCurlPageKey? = nil,
+                        recording: ReaderCurlTurnRecording? = nil,
                         completion: @escaping () -> Void) {
         let bounds = CGRect(origin: .zero, size: surface.bounds.size)
         guard bounds.width >= 2, bounds.height >= 2, !surface.isHidden else {
@@ -59,13 +65,40 @@ final class ReaderCurlAnimation {
         }
         guard let turn = ReaderCurlTurn.begin(in: surface, from: from, to: to, spreadGap: spreadGap,
                                               forward: forward, paper: paper,
-                                              depth: 2 * bounds.width) else {
+                                              depth: 2 * bounds.width,
+                                              key: key, recording: recording) else {
             ReaderCurlFallback.crossfade(in: surface, from: from, paper: paper, completion: completion)
             return
         }
         // The tap turn is the same leaf, held where the caller asked, carried over on the spring.
         turn.held(at: grabY)
         turn.settle(landed: true, velocity: 2, completion: completion)
+    }
+
+    /// Builds and caches the atlases one prepared turn will need, on an idle main-queue turn. The
+    /// upload is real work; doing it here keeps it off the first frame of the gesture.
+    @discardableResult
+    static func prepare(from: UIImage, to: UIImage, size: CGSize, scale: CGFloat,
+                        spreadGap: CGFloat?, forward: Bool, paper: UIColor,
+                        key: ReaderCurlPageKey) -> Bool {
+        if ReaderCurlSceneCache.take(key) != nil { return true }
+        guard size.width >= 2, size.height >= 2, let renderer = ReaderCurlGPU.shared() else {
+            return false
+        }
+        let bounds = CGRect(origin: .zero, size: size)
+        let layout = ReaderCurlLayout(bounds: bounds, spreadGap: spreadGap, forward: forward)
+        guard let scene = ReaderCurlScene.make(layout: layout, from: from, to: to,
+                                               forward: forward, paper: paper, grab: 0.65,
+                                               scale: scale, renderer: renderer) else {
+            return false
+        }
+        ReaderCurlSceneCache.put(key, scene)
+        return true
+    }
+
+    /// Whether the atlases for this exact key are already resident.
+    static func isPrepared(_ key: ReaderCurlPageKey) -> Bool {
+        ReaderCurlSceneCache.take(key) != nil
     }
 }
 
@@ -293,6 +326,9 @@ private final class ReaderCurlMetalView: MTKView {
     private let renderer: ReaderCurlRenderer
     private let scene: ReaderCurlScene
     private let firstFrame = ReaderCurlFirstFrame()
+    /// Set while a turn is being measured: the sampled turn's token and the gesture's input time.
+    var metricsToken: Int?
+    var inputUptime: CFTimeInterval?
     /// The leaf's shape and axis tilt for the frame about to be drawn.
     var shape: ReaderCurlShape
     var tilt: CGFloat = 0
@@ -369,22 +405,45 @@ private final class ReaderCurlMetalView: MTKView {
         encoder.setFragmentTexture(flatMode == 2 ? scene.destination : scene.source, index: 4)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
+
+        let isFirstDrawnFrame = !askedForFirstFrame
+        askedForFirstFrame = true
+        let token = metricsToken
+        let input = inputUptime
+        let reachedScreen = firstFrame
+        // Presentation, not GPU completion, is when the pixels reach the screen. Every drawable
+        // is measured (drag and settle both draw here); the handler is the only per-frame cost.
+        // The simulator's Metal does not expose presentation timing at all, so its turns record
+        // an honestly unavailable interval instead of a CPU-clock guess.
+        #if !targetEnvironment(simulator)
+        drawable.addPresentedHandler { presented in
+            reachedScreen.markPresented()
+            if isFirstDrawnFrame, ReaderCurlDiagnostics.shared.enabled {
+                let time = presented.presentedTime
+                let latency: CFTimeInterval? = time.isFinite && time > 0
+                    ? input.map { max(0, time - $0) } : nil
+                ReaderCurlDiagnostics.shared.reportPresented(firstFrameLatency: latency)
+            }
+            if let token {
+                ReaderCurlMetrics.shared.recordPresentation(token: token,
+                                                           presentedTime: presented.presentedTime)
+            }
+        }
+        #endif
         buffer.present(drawable)
-        if !askedForFirstFrame {
-            askedForFirstFrame = true
-            let frame = firstFrame
+        if ReaderCurlDiagnostics.shared.enabled {
             buffer.addCompletedHandler { completed in
-                let status = completed.status
-                let error = completed.error?.localizedDescription
-                if status == .completed { frame.markPresented() }
-                ReaderCurlDiagnostics.shared.report(status: status, error: error)
+                guard completed.status == .error else { return }
+                ReaderCurlDiagnostics.shared.reportError(
+                    completed.status, error: completed.error?.localizedDescription
+                )
             }
         }
         buffer.commit()
     }
 }
 
-/// One-shot flag for "a frame reached the screen", set from Metal's completion thread.
+/// One-shot flag for "a frame reached the screen", set from the drawable's presentation handler.
 private final class ReaderCurlFirstFrame: @unchecked Sendable {
     private let lock = NSLock()
     private var presented = false
@@ -403,9 +462,10 @@ private final class ReaderCurlFirstFrame: @unchecked Sendable {
 }
 
 /// Proof for the UI diagnostics runs: with `-uiCurlDiagnostics`, the first frame that reaches the
-/// screen logs once — `CURL_RENDER_READY status=completed`, or `CURL_RENDER_ERROR` with the
-/// command buffer's error — so `log show --predicate 'eventMessage CONTAINS "CURL_RENDER"'` shows
-/// the GPU path ran, apart from the frames themselves. Without the flag nothing is logged.
+/// screen logs once — `CURL_RENDER_READY status=presented` with the input-to-first-present
+/// latency when the caller measured one — so `log show --predicate 'eventMessage CONTAINS
+/// "CURL_RENDER"'` shows the pixels were actually presented, not merely that the GPU finished.
+/// An errored command buffer logs `CURL_RENDER_ERROR`. Without the flag nothing is logged.
 private final class ReaderCurlDiagnostics: @unchecked Sendable {
     static let shared = ReaderCurlDiagnostics()
 
@@ -413,18 +473,23 @@ private final class ReaderCurlDiagnostics: @unchecked Sendable {
     private let lock = NSLock()
     private var reported = false
 
-    func report(status: MTLCommandBufferStatus, error: String?) {
+    func reportPresented(firstFrameLatency: CFTimeInterval?) {
         guard enabled else { return }
         lock.lock()
         let first = !reported
         reported = true
         lock.unlock()
         guard first else { return }
-        if status == .completed {
-            NSLog("CURL_RENDER_READY status=completed")
+        if let firstFrameLatency, firstFrameLatency.isFinite {
+            NSLog("CURL_RENDER_READY status=presented firstFrameMs=%.1f", firstFrameLatency * 1000)
         } else {
-            NSLog("CURL_RENDER_ERROR status=%@ error=%@", status.name, error ?? "none")
+            NSLog("CURL_RENDER_READY status=presented")
         }
+    }
+
+    func reportError(_ status: MTLCommandBufferStatus, error: String?) {
+        guard enabled else { return }
+        NSLog("CURL_RENDER_ERROR status=%@ error=%@", status.name, error ?? "none")
     }
 }
 
@@ -596,28 +661,37 @@ private enum ReaderCurlGPU {
     }
 }
 
-/// Keys the atlases one turn draws from, so the next turn over the same pages
-/// reuses them instead of uploading both whole-page textures again.
-struct ReaderCurlPageKey: Hashable {
-    let chapter: Int
-    let lead: Int
-    let forward: Bool
-}
+/// Bounded store of the atlases the last few prepared turns draw from, so a tap or drag over an
+/// idle-prewarmed page reuses its textures instead of uploading both whole-page images again.
 
 @MainActor
 private enum ReaderCurlSceneCache {
-    private static var entry: (key: ReaderCurlPageKey, scene: ReaderCurlScene)?
+    private static let limit = 3
+    private static var entries: [ReaderCurlPageKey: ReaderCurlScene] = [:]
+    private static var order: [ReaderCurlPageKey] = []
 
-    static func take(_ key: ReaderCurlPageKey) -> ReaderCurlScene? {
-        guard let entry, entry.key == key else { return nil }
-        return entry.scene
-    }
+    static func take(_ key: ReaderCurlPageKey) -> ReaderCurlScene? { entries[key] }
 
     static func put(_ key: ReaderCurlPageKey, _ scene: ReaderCurlScene) {
-        entry = (key, scene)
+        if entries[key] == nil { order.append(key) }
+        entries[key] = scene
+        while order.count > limit {
+            entries.removeValue(forKey: order.removeFirst())
+        }
     }
 
-    static func clear() { entry = nil }
+    /// Forgets one store's atlases when its reader goes away, leaving other readers' alone.
+    static func removeAll(renderer: Int) {
+        for key in order where key.renderer == renderer {
+            entries.removeValue(forKey: key)
+        }
+        order.removeAll { $0.renderer == renderer }
+    }
+
+    static func clear() {
+        entries.removeAll()
+        order.removeAll()
+    }
 }
 // MARK: - One turn
 
@@ -648,15 +722,26 @@ final class ReaderCurlTurn {
     private var amount: CGFloat = 0
     private var pendingCompletion: (() -> Void)?
     private var finished = false
+    /// Measurement for this turn: the sampled token, the display cadence it is scored against, the
+    /// frame the finger arrived on, and the frames it drew.
+    private let metricsToken: Int
+    private let frameTargetFPS: Int
+    private let inputUptime: CFTimeInterval?
+    private var frames = 0
+    private var lateFrames = 0
 
     private init(surface: UIView, renderer: ReaderCurlRenderer, scene: ReaderCurlScene,
-                 from: UIImage, paper: UIColor) {
+                 from: UIImage, paper: UIColor, metricsToken: Int, frameTargetFPS: Int,
+                 inputUptime: CFTimeInterval?) {
         self.surface = surface
         self.renderer = renderer
         self.scene = scene
         self.layout = scene.layout
         self.from = from
         self.paper = paper
+        self.metricsToken = metricsToken
+        self.frameTargetFPS = frameTargetFPS
+        self.inputUptime = inputUptime
     }
 
     /// Starts a hand-driven turn over `surface`, or nil when it cannot be drawn at all (no Metal,
@@ -669,7 +754,8 @@ final class ReaderCurlTurn {
     /// normalised: 0 with the leaf on its page, 1 with it landed.
     static func begin(in surface: UIView, from: UIImage, to: UIImage, spreadGap: CGFloat?,
                       forward: Bool, paper: UIColor, depth: CGFloat,
-                      key: ReaderCurlPageKey? = nil) -> ReaderCurlTurn? {
+                      key: ReaderCurlPageKey? = nil,
+                      recording: ReaderCurlTurnRecording? = nil) -> ReaderCurlTurn? {
         let bounds = CGRect(origin: .zero, size: surface.bounds.size)
         guard depth > 0, depth.isFinite, bounds.width >= 2, bounds.height >= 2, !surface.isHidden,
               !UIAccessibility.isReduceMotionEnabled, let renderer = ReaderCurlGPU.shared() else {
@@ -681,8 +767,10 @@ final class ReaderCurlTurn {
         }
         let layout = ReaderCurlLayout(bounds: bounds, spreadGap: spreadGap, forward: forward)
         let scene: ReaderCurlScene
+        var usedCache = false
         if let key, let cached = ReaderCurlSceneCache.take(key) {
             scene = cached
+            usedCache = true
         } else {
             guard let made = ReaderCurlScene.make(layout: layout, from: from, to: to,
                                                   forward: forward, paper: paper, grab: 0.65,
@@ -691,8 +779,19 @@ final class ReaderCurlTurn {
             scene = made
             if let key { ReaderCurlSceneCache.put(key, scene) }
         }
+        let measured = recording ?? ReaderCurlTurnRecording(
+            category: key == nil ? .crossChapter : (usedCache ? .warm : .cold),
+            forward: forward,
+            cacheHit: usedCache,
+            snapshotMilliseconds: 0,
+            textureMilliseconds: 0,
+            inputUptime: nil
+        )
+        let token = ReaderCurlMetrics.shared.begin(measured)
         let turn = ReaderCurlTurn(surface: surface, renderer: renderer, scene: scene, from: from,
-                                  paper: paper)
+                                  paper: paper, metricsToken: token,
+                                  frameTargetFPS: ReaderCurlDisplay.frameTargetFPS,
+                                  inputUptime: measured.inputUptime)
         turn.show()
         return turn
     }
@@ -700,9 +799,14 @@ final class ReaderCurlTurn {
     /// Drops the retained atlases and the once-a-page settings that no longer apply.
     static func clearCache() { ReaderCurlSceneCache.clear() }
 
+    /// Drops one reader's retained atlases when that reader goes away.
+    static func clearCache(for renderer: Int) {
+        ReaderCurlSceneCache.removeAll(renderer: renderer)
+    }
+
     /// The row of the leaf the turn is held by, before a finger has moved it: the tap turn keeps
     /// the row its caller asked for.
-    fileprivate func held(at grabY: CGFloat) {
+    func held(at grabY: CGFloat) {
         guard !finished else { return }
         grab = min(max(grabY, 0), 1)
         draw()
@@ -748,9 +852,12 @@ final class ReaderCurlTurn {
     /// Takes the turn off the surface at once, on whatever page the caller has put there.
     func cancelImmediately() {
         guard !finished else { return }
+        finished = true
+        ReaderCurlMetrics.shared.end(token: metricsToken, schedulerFrames: frames,
+                                     schedulerLateFrames: lateFrames,
+                                     frameTargetFPS: frameTargetFPS, landed: false)
         let completion = pendingCompletion
         pendingCompletion = nil
-        finished = true
         link?.invalidate()
         link = nil
         overlay?.onStop = nil
@@ -765,6 +872,8 @@ final class ReaderCurlTurn {
         let overlay = ReaderCurlMetalView(frame: layout.bounds, renderer: renderer, scene: scene)
         overlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         overlay.onStop = { [weak self] in self?.abandon() }
+        overlay.metricsToken = metricsToken
+        overlay.inputUptime = inputUptime
         self.overlay = overlay
 
         let cover = UIImageView(image: from)
@@ -786,6 +895,10 @@ final class ReaderCurlTurn {
         guard !finished else { return }
         let raw = link.timestamp - lastTick
         lastTick = link.timestamp
+        frames &+= 1
+        // A frame that arrives well after its neighbour was a visible hitch: one frame is a
+        // dropped frame at 60 Hz and two at 120.
+        if raw > ReaderCurlDisplay.frameInterval * 1.5 { lateFrames &+= 1 }
         // A dropped frame or a first tick before the link's clock must not jump the paper; the
         // spring is stepped in closed form, so a bounded step is all it needs.
         let dt = min(max(raw, 1.0 / 240.0), 1.0 / 30.0)
@@ -821,6 +934,9 @@ final class ReaderCurlTurn {
     private func finish(landed: Bool) {
         guard !finished else { return }
         finished = true
+        ReaderCurlMetrics.shared.end(token: metricsToken, schedulerFrames: frames,
+                                     schedulerLateFrames: lateFrames,
+                                     frameTargetFPS: frameTargetFPS, landed: landed)
         link?.invalidate()
         link = nil
         amount = landed ? 1 : 0

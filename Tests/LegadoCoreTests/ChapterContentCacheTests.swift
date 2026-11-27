@@ -235,6 +235,48 @@ struct ChapterContentCacheTests {
         #expect(ChapterCachePlanner.plan(chapters: chapters, startIndex: 99).map(\.chapter.index) == [1])
         #expect(ChapterCachePlanner.plan(chapters: chapters, startIndex: 0, limit: 0).isEmpty)
     }
+
+    @Test func invalidateMemoryForgetsStampsWithoutTouchingDownloadedBodies() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = ChapterContentCache(directory: directory)
+        let coordinator = ChapterContentCoordinator(loader: StubChapterLoader(content: "网络正文"), cache: cache)
+        let book = Book(bookUrl: "book", name: "书", origin: "source")
+        let chapter = BookChapter(url: "chapter", title: "章", bookUrl: book.bookUrl, index: 0)
+        let source = BookSource(bookSourceUrl: "source", bookSourceName: "源")
+        try await cache.save(.init(bookURL: book.bookUrl, chapterURL: chapter.url,
+                                   content: "离线正文", supplementalContent: "副文", sourceID: source.id))
+
+        let first = try #require(await coordinator.cachedContent(book: book, chapter: chapter, source: source))
+        let oldStamp = try #require(first.stamp)
+        #expect(first.report.content == "离线正文\n副文")
+        #expect(cache.isCurrent(oldStamp))
+        #expect(try await cache.statistics().entries == 1)
+        let file = try #require(FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).first)
+        let body = try Data(contentsOf: file)
+        let modified = try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date
+
+        await cache.invalidateMemory()
+
+        #expect(!cache.isCurrent(oldStamp))
+        #expect(try Data(contentsOf: file) == body)
+        #expect(try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date == modified)
+        #expect(try await cache.statistics().entries == 1)
+        #expect(try await cache.load(bookURL: book.bookUrl, chapterURL: chapter.url)?.content == "离线正文")
+
+        let reloaded = try #require(await coordinator.cachedContent(book: book, chapter: chapter, source: source))
+        let newStamp = try #require(reloaded.stamp)
+        #expect(reloaded.report.content == "离线正文\n副文")
+        #expect(cache.isCurrent(newStamp))
+        #expect(!cache.isCurrent(oldStamp))
+
+        try await cache.removeAll()
+
+        #expect(!cache.isCurrent(oldStamp))
+        #expect(!cache.isCurrent(newStamp))
+        #expect(try await cache.statistics().entries == 0)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
 }
 
 private actor StubChapterLoader: ChapterContentLoading {

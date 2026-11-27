@@ -145,6 +145,33 @@
         ED1000000000000000000003 /* EPUBReaderIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED2000000000000000000003; };
 		C01800000000000000000001 /* ChapterImages.swift in Sources */ = {isa = PBXBuildFile; fileRef = C01700000000000000000001; };
 		C01800000000000000000002 /* ReaderComicView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C01700000000000000000002; };
+		C04710000000000000000001 /* BackupAndroidImport.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000001; };
+		C04710000000000000000002 /* BackupArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000002; };
+		C04710000000000000000003 /* BackupFormat.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000003; };
+		C04710000000000000000004 /* BackupHooks.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000004; };
+		C04710000000000000000005 /* BackupPaths.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000005; };
+		C04710000000000000000006 /* BackupRuntimeState.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000006; };
+		C04710000000000000000007 /* BackupSettingsSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000007; };
+		C04710000000000000000008 /* BackupWebDAV.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000008; };
+		C04710000000000000000009 /* SQLiteBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000009; };
+		C0471000000000000000000A /* BackupService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0472000000000000000000A; };
+		C0471000000000000000000B /* BookNotes.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0472000000000000000000B; };
+		C0471000000000000000000C /* ReadingTextConversion.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0472000000000000000000C; };
+		C0471000000000000000000D /* OfflineDownloadModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0472000000000000000000D; };
+		C0471000000000000000000E /* OfflineDownloadStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0472000000000000000000E; };
+		C0471000000000000000000F /* OfflineDownloadEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0472000000000000000000F; };
+		C04710000000000000000010 /* SourceDiagnosticExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000010; };
+		C04710000000000000000011 /* BackupRestoreEnvironment.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000011; };
+		C04710000000000000000012 /* BackupRestoreModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000012; };
+		C04710000000000000000013 /* BackupRestoreView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000013; };
+		C04710000000000000000014 /* ReaderPerformance.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000014; };
+		C04710000000000000000015 /* BookNotesModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000015; };
+		C04710000000000000000016 /* BookNotesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000016; };
+		C04710000000000000000017 /* OfflineDownloadCenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000017; };
+		C04710000000000000000018 /* OfflineDownloadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000018; };
+		C04710000000000000000019 /* BookshelfSmartGroups.swift in Sources */ = {isa = PBXBuildFile; fileRef = C04720000000000000000019; };
+		C0471000000000000000001A /* ReaderPagePreparationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0472000000000000000001A; };
+		C0471000000000000000001B /* ReaderProductFeaturesUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0472000000000000000001B; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -285,6 +312,33 @@
         ED2000000000000000000003 /* EPUBReaderIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderTests/EPUBReaderIntegrationTests.swift; sourceTree = SOURCE_ROOT; };
 		C01700000000000000000001 /* ChapterImages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Book/ChapterImages.swift; sourceTree = SOURCE_ROOT; };
 		C01700000000000000000002 /* ReaderComicView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/Reader/ReaderComicView.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000001 /* BackupAndroidImport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Backup/BackupAndroidImport.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000002 /* BackupArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Backup/BackupArchive.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000003 /* BackupFormat.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Backup/BackupFormat.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000004 /* BackupHooks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Backup/BackupHooks.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000005 /* BackupPaths.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Backup/BackupPaths.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000006 /* BackupRuntimeState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Backup/BackupRuntimeState.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000007 /* BackupSettingsSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Backup/BackupSettingsSnapshot.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000008 /* BackupWebDAV.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Backup/BackupWebDAV.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000009 /* SQLiteBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Backup/SQLiteBackup.swift; sourceTree = SOURCE_ROOT; };
+		C0472000000000000000000A /* BackupService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Backup/BackupService.swift; sourceTree = SOURCE_ROOT; };
+		C0472000000000000000000B /* BookNotes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Book/BookNotes.swift; sourceTree = SOURCE_ROOT; };
+		C0472000000000000000000C /* ReadingTextConversion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Book/ReadingTextConversion.swift; sourceTree = SOURCE_ROOT; };
+		C0472000000000000000000D /* OfflineDownloadModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Book/OfflineDownloadModels.swift; sourceTree = SOURCE_ROOT; };
+		C0472000000000000000000E /* OfflineDownloadStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Book/OfflineDownloadStore.swift; sourceTree = SOURCE_ROOT; };
+		C0472000000000000000000F /* OfflineDownloadEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Book/OfflineDownloadEngine.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000010 /* SourceDiagnosticExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Debugging/SourceDiagnosticExport.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000011 /* BackupRestoreEnvironment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/Settings/BackupRestoreEnvironment.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000012 /* BackupRestoreModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/Settings/BackupRestoreModel.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000013 /* BackupRestoreView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/Settings/BackupRestoreView.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000014 /* ReaderPerformance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/Reader/ReaderPerformance.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000015 /* BookNotesModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/Books/BookNotesModel.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000016 /* BookNotesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/Books/BookNotesView.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000017 /* OfflineDownloadCenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/Activity/OfflineDownloadCenter.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000018 /* OfflineDownloadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/Features/Activity/OfflineDownloadView.swift; sourceTree = SOURCE_ROOT; };
+		C04720000000000000000019 /* BookshelfSmartGroups.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sources/LegadoCore/Domain/BookshelfSmartGroups.swift; sourceTree = SOURCE_ROOT; };
+		C0472000000000000000001A /* ReaderPagePreparationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderTests/ReaderPagePreparationTests.swift; sourceTree = SOURCE_ROOT; };
+		C0472000000000000000001B /* ReaderProductFeaturesUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests/LegadoReaderUITests/ReaderProductFeaturesUITests.swift; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -309,6 +363,33 @@
 		D40000000000000000000001 = {
 			isa = PBXGroup;
 			children = (
+				C0472000000000000000001B /* ReaderProductFeaturesUITests.swift */,
+				C04720000000000000000019 /* BookshelfSmartGroups.swift */,
+				C0472000000000000000001A /* ReaderPagePreparationTests.swift */,
+				C04720000000000000000001 /* BackupAndroidImport.swift */,
+				C04720000000000000000002 /* BackupArchive.swift */,
+				C04720000000000000000003 /* BackupFormat.swift */,
+				C04720000000000000000004 /* BackupHooks.swift */,
+				C04720000000000000000005 /* BackupPaths.swift */,
+				C04720000000000000000006 /* BackupRuntimeState.swift */,
+				C04720000000000000000007 /* BackupSettingsSnapshot.swift */,
+				C04720000000000000000008 /* BackupWebDAV.swift */,
+				C04720000000000000000009 /* SQLiteBackup.swift */,
+				C0472000000000000000000A /* BackupService.swift */,
+				C0472000000000000000000B /* BookNotes.swift */,
+				C0472000000000000000000C /* ReadingTextConversion.swift */,
+				C0472000000000000000000D /* OfflineDownloadModels.swift */,
+				C0472000000000000000000E /* OfflineDownloadStore.swift */,
+				C0472000000000000000000F /* OfflineDownloadEngine.swift */,
+				C04720000000000000000010 /* SourceDiagnosticExport.swift */,
+				C04720000000000000000011 /* BackupRestoreEnvironment.swift */,
+				C04720000000000000000012 /* BackupRestoreModel.swift */,
+				C04720000000000000000013 /* BackupRestoreView.swift */,
+				C04720000000000000000014 /* ReaderPerformance.swift */,
+				C04720000000000000000015 /* BookNotesModel.swift */,
+				C04720000000000000000016 /* BookNotesView.swift */,
+				C04720000000000000000017 /* OfflineDownloadCenter.swift */,
+				C04720000000000000000018 /* OfflineDownloadView.swift */,
 				AA2200000000000000000001 /* SourceEditorView.swift */,
 				AA2200000000000000000002 /* ReplaceRuleEditorView.swift */,
 				AA2200000000000000000003 /* SyntaxCodeEditor.swift */,
@@ -753,12 +834,37 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		B30000000000000000000050 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B10000000000000000000050, AA1100000000000000000009, AA1100000000000000000010, DA1000000000000000000001); runOnlyForDeploymentPostprocessing = 0; };
-		B30000000000000000000030 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B10000000000000000000030, BC1000000000000000000001, ED1000000000000000000003, DA1000000000000000000002); runOnlyForDeploymentPostprocessing = 0; };
+		B30000000000000000000050 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B10000000000000000000050, AA1100000000000000000009, AA1100000000000000000010, DA1000000000000000000001, C0471000000000000000001B); runOnlyForDeploymentPostprocessing = 0; };
+		B30000000000000000000030 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B10000000000000000000030, BC1000000000000000000001, ED1000000000000000000003, DA1000000000000000000002, C0471000000000000000001A); runOnlyForDeploymentPostprocessing = 0; };
 		D30000000000000000000002 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				C04710000000000000000019 /* BookshelfSmartGroups.swift in Sources */,
+				C04710000000000000000001 /* BackupAndroidImport.swift in Sources */,
+				C04710000000000000000002 /* BackupArchive.swift in Sources */,
+				C04710000000000000000003 /* BackupFormat.swift in Sources */,
+				C04710000000000000000004 /* BackupHooks.swift in Sources */,
+				C04710000000000000000005 /* BackupPaths.swift in Sources */,
+				C04710000000000000000006 /* BackupRuntimeState.swift in Sources */,
+				C04710000000000000000007 /* BackupSettingsSnapshot.swift in Sources */,
+				C04710000000000000000008 /* BackupWebDAV.swift in Sources */,
+				C04710000000000000000009 /* SQLiteBackup.swift in Sources */,
+				C0471000000000000000000A /* BackupService.swift in Sources */,
+				C0471000000000000000000B /* BookNotes.swift in Sources */,
+				C0471000000000000000000C /* ReadingTextConversion.swift in Sources */,
+				C0471000000000000000000D /* OfflineDownloadModels.swift in Sources */,
+				C0471000000000000000000E /* OfflineDownloadStore.swift in Sources */,
+				C0471000000000000000000F /* OfflineDownloadEngine.swift in Sources */,
+				C04710000000000000000010 /* SourceDiagnosticExport.swift in Sources */,
+				C04710000000000000000011 /* BackupRestoreEnvironment.swift in Sources */,
+				C04710000000000000000012 /* BackupRestoreModel.swift in Sources */,
+				C04710000000000000000013 /* BackupRestoreView.swift in Sources */,
+				C04710000000000000000014 /* ReaderPerformance.swift in Sources */,
+				C04710000000000000000015 /* BookNotesModel.swift in Sources */,
+				C04710000000000000000016 /* BookNotesView.swift in Sources */,
+				C04710000000000000000017 /* OfflineDownloadCenter.swift in Sources */,
+				C04710000000000000000018 /* OfflineDownloadView.swift in Sources */,
 				AA1100000000000000000001 /* SourceEditorView.swift in Sources */,
 				AA1100000000000000000002 /* ReplaceRuleEditorView.swift in Sources */,
 				AA1100000000000000000003 /* SyntaxCodeEditor.swift in Sources */,

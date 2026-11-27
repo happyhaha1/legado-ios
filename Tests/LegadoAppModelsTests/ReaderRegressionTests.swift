@@ -848,6 +848,171 @@ struct ReaderRegressionTests {
         #expect(model.scrollChapters.isEmpty)
         #expect(!model.isLoadingScrollAhead)
     }
+    @Test func textConversionKeepsSourceAnchorsAndPersistedChapterText() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var book = Book(bookUrl: "conversion-book", name: "书", origin: "source")
+        book.readConfig = BookReadConfig()
+        book.readConfig?.textConversion = .simplified
+        let chapters = [BookChapter(url: "chapter0", title: "第0章", bookUrl: book.bookUrl, index: 0)]
+        let original = "後臺測試\n第二段"
+        let cache = ChapterContentCache(directory: directory)
+        try await cache.save(.init(bookURL: book.bookUrl, chapterURL: chapters[0].url,
+                                   content: original, sourceID: book.origin))
+        let model = ReaderViewModel(book: book, chapters: chapters, initialIndex: 0,
+                                    source: .init(bookSourceUrl: book.origin, bookSourceName: "源"),
+                                    service: SourceAwareReaderLoader(), cache: cache)
+
+        await model.load(rules: [], prefetchNextChapter: false)
+        #expect(model.content == original)
+        #expect(model.displayContent == "后台测试\n第二段")
+        for offset in 0...model.content.utf16.count {
+            let display = model.displayPosition(forSourcePosition: offset)
+            #expect(model.sourcePosition(forDisplayPosition: display) == offset)
+            let range = model.displayRange(forSourceRange: NSRange(location: offset, length: 0))
+            #expect(model.sourceRange(forDisplayRange: range).location == offset)
+        }
+        let displayOffset = model.displayPosition(forSourcePosition: 2)
+        let updated = model.setTextConversion(.original, currentDisplayPosition: displayOffset)
+        #expect(updated.readConfig?.textConversion == nil)
+        #expect(model.textConversion == .original)
+        #expect(model.requestedPosition == 2)
+        #expect(model.displayContent == original)
+        #expect(try JSONDecoder().decode(Book.self, from: JSONEncoder().encode(updated))
+            .readConfig?.textConversion == nil)
+        #expect(try await cache.load(bookURL: book.bookUrl, chapterURL: chapters[0].url)?.content == original)
+
+        let converted = model.setTextConversion(.simplified, currentDisplayPosition: 0)
+        #expect(converted.readConfig?.textConversion == .simplified)
+        #expect(model.displayContent == "后台测试\n第二段")
+        #expect(model.content == original)
+    }
+
+    @Test func notesPersistThroughRepositoryAndRestoreReload() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("book-notes.json")
+        let repository = FileBookNoteRepository(fileURL: fileURL)
+        let book = Book(bookUrl: "note-book", name: "书", author: "作者", origin: "source")
+        let model = BookNotesModel(repository: repository)
+        await model.load(for: book)
+        #expect(await model.addNote(book: book, chapterIndex: 1, chapterTitle: "二",
+                                    position: 4, quote: "引用", body: "笔记一"))
+        #expect(await model.addNote(book: book, chapterIndex: 0, chapterTitle: "一",
+                                    position: 2, quote: "", body: "笔记二"))
+        #expect(model.notes.map(\.chapterIndex) == [0, 1])
+        let later = try #require(model.notes.last)
+        #expect(await model.update(later, body: "改过"))
+        #expect(model.notes.last?.body == "改过")
+        let blank = await model.addNote(book: book, chapterIndex: 0, chapterTitle: "",
+                                        position: 2, quote: "", body: "   ")
+        #expect(!blank)
+
+        await model.prepareForRestore()
+        #expect(model.notes.isEmpty)
+        let restored = BookNote(bookUrl: book.bookUrl, bookName: book.name, chapterIndex: 3,
+                                chapterTitle: "三", chapterPosition: 9, body: "恢复后")
+        try await repository.saveNotes([restored])
+        await model.reloadAfterRestore()
+        #expect(model.notes == [restored])
+
+        let reopened = BookNotesModel(repository: FileBookNoteRepository(fileURL: fileURL))
+        await reopened.load(for: book)
+        #expect(reopened.notes == [restored])
+        #expect(await reopened.delete(restored))
+        #expect(try await repository.loadNotes().isEmpty)
+    }
+
+    @Test func smartGroupsDeriveFromProgressWithoutChangingManualGroups() async throws {
+        var unread = Book(bookUrl: "unread", name: "未读", origin: "source")
+        unread.totalChapterNum = 10
+        var reading = Book(bookUrl: "reading", name: "在读", origin: "source")
+        reading.totalChapterNum = 10
+        reading.durChapterIndex = 2
+        reading.durChapterPos = 30
+        reading.group = 1
+        var finished = Book(bookUrl: "finished", name: "读完", origin: "source")
+        finished.totalChapterNum = 10
+        finished.durChapterIndex = 9
+        finished.readConfig = BookReadConfig()
+        finished.readConfig?.completedChapterIndex = 9
+        let group = BookGroup(groupId: 1, groupName: "手工")
+        let library = BookLibraryModel(
+            repository: InMemoryBookRepository(books: [unread, reading, finished]),
+            groupRepository: InMemoryBookGroupRepository(groups: [group])
+        )
+
+        await library.load()
+        #expect(library.smartGroup == .all)
+        #expect(library.smartGroupCounts == [.all: 3, .unread: 1, .reading: 1, .finished: 1])
+        #expect(library.books(in: BookshelfSmartGroup.finished).map(\.bookUrl) == ["finished"])
+        library.selectSmartGroup(.finished)
+        #expect(library.smartGroup == BookshelfSmartGroup.finished)
+        #expect(library.books(in: group).map(\.bookUrl) == ["reading"])
+        #expect(library.books(in: group, smartGroup: .unread).isEmpty)
+        #expect(library.books(in: group, smartGroup: .reading).map(\.bookUrl) == ["reading"])
+    }
+
+    @Test func smartGroupsRequireReachedChapterEndAndResetWhenSourceGrows() async throws {
+        var lastChapterFirstPage = Book(bookUrl: "last-first", name: "末章首页", origin: "source")
+        lastChapterFirstPage.totalChapterNum = 10
+        lastChapterFirstPage.durChapterIndex = 9
+        #expect(BookshelfSmartGroupResolver.readState(of: lastChapterFirstPage) == .reading)
+
+        lastChapterFirstPage.readConfig = BookReadConfig()
+        lastChapterFirstPage.readConfig?.completedChapterIndex = 9
+        #expect(BookshelfSmartGroupResolver.readState(of: lastChapterFirstPage) == .finished)
+
+        // A source refresh appends a chapter: the old marker is no longer the
+        // last index, so the book is honestly back to reading.
+        lastChapterFirstPage.totalChapterNum = 11
+        #expect(BookshelfSmartGroupResolver.readState(of: lastChapterFirstPage) == .reading)
+
+        var singleChapter = Book(bookUrl: "single", name: "单章", origin: "source")
+        singleChapter.totalChapterNum = 1
+        #expect(BookshelfSmartGroupResolver.readState(of: singleChapter) == .unread)
+        singleChapter.durChapterPos = 3
+        #expect(BookshelfSmartGroupResolver.readState(of: singleChapter) == .reading)
+        singleChapter.readConfig = BookReadConfig()
+        singleChapter.readConfig?.completedChapterIndex = 0
+        #expect(BookshelfSmartGroupResolver.readState(of: singleChapter) == .finished)
+
+        // Legacy configs without the marker decode safely and never claim to be
+        // finished merely because the reader sat on the last chapter.
+        let legacy = try JSONDecoder().decode(BookReadConfig.self, from: Data("{}".utf8))
+        #expect(legacy.completedChapterIndex == nil)
+
+        let library = BookLibraryModel(
+            repository: InMemoryBookRepository(books: [lastChapterFirstPage]),
+            groupRepository: InMemoryBookGroupRepository(groups: [])
+        )
+        await library.load()
+        let finishedBook = try #require(library.books.first(where: { $0.bookUrl == "last-first" }))
+        await library.updateProgress(
+            for: finishedBook,
+            chapter: BookChapter(url: "chapter-0", title: "第一章", bookUrl: finishedBook.bookUrl, index: 0),
+            position: 0
+        )
+        #expect(library.smartGroupCounts[.finished] == 0)
+        #expect(library.smartGroupCounts[.reading] == 1)
+    }
+
+    @Test func textConversionOffsetsHandleEmojiAndCombiningMarks() {
+        let source = "😀 e\u{301} 後臺測試\n第二段"
+        let result = ReadingTextConverter(mode: .simplified).convert(source)
+        #expect(result.text == "😀 e\u{301} 后台测试\n第二段")
+        #expect(result.isExactMapping)
+        for offset in 0...source.utf16.count {
+            let display = result.displayOffset(forSourceOffset: offset)
+            #expect(result.sourceOffset(forDisplayOffset: display) == offset)
+        }
+        // Offset 1 is inside the surrogate pair; combining marks keep their own
+        // UTF-16 boundary, so identity mapping must be exact there too.
+        #expect(result.displayOffset(forSourceOffset: 1) == 1)
+        #expect(result.sourceOffset(forDisplayOffset: 1) == 1)
+        let range = NSRange(location: 1, length: 3)
+        #expect(result.sourceRange(forDisplayRange: result.displayRange(forSourceRange: range)) == range)
+    }
 }
 
 private actor ResegmentationReaderLoader: ChapterContentLoading {

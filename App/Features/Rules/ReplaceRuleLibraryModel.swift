@@ -20,6 +20,7 @@ final class ReplaceRuleLibraryModel: ObservableObject {
     private let importer = ReplaceRuleImporter()
     private var saveTask: Task<Result<Void, Error>, Never>?
     private var saveGeneration = 0
+    private var loadGeneration = 0
     private var persistedRules: [ReplaceRule] = []
 
     init(repository: any ReplaceRuleRepository) { self.repository = repository }
@@ -35,8 +36,47 @@ final class ReplaceRuleLibraryModel: ObservableObject {
     }
 
     func load() async {
-        do { rules = try await repository.load(); persistedRules = rules }
-        catch { notice = .init(kind: .error, title: "净化规则读取失败", detail: error.localizedDescription) }
+        guard !BackupRuntimeState.isRestoring else { return }
+        let generation = loadGeneration
+        do {
+            let loaded = try await repository.load()
+            guard generation == loadGeneration else { return }
+            rules = loaded
+            persistedRules = loaded
+        } catch {
+            guard generation == loadGeneration else { return }
+            present(error, title: "净化规则读取失败")
+        }
+    }
+
+    /// Settles queued writes and invalidates in-flight loads and imports before
+    /// the backup service replaces the database and JSON files.
+    func prepareForRestore() async {
+        loadGeneration &+= 1
+        // A settled save must not roll the visible rules back over restored
+        // data if it fails after the flag is set.
+        saveGeneration &+= 1
+        if let saveTask { _ = await saveTask.value }
+        saveTask = nil
+    }
+
+    /// Force-reloads every persisted rule after a restore so rules the backup
+    /// removed disappear even though the list was already populated.
+    func reloadAfterRestore() async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        do {
+            let loaded = try await repository.load()
+            guard generation == loadGeneration else { return }
+            rules = loaded
+            persistedRules = loaded
+            notice = nil
+        } catch {
+            guard generation == loadGeneration else { return }
+            rules = []
+            persistedRules = []
+            present(error, title: "净化规则读取失败")
+        }
     }
 
     func importFiles(_ urls: [URL]) async {
@@ -53,13 +93,14 @@ final class ReplaceRuleLibraryModel: ObservableObject {
             try await saveRules(updated)
             notice = .init(kind: .success, title: "净化规则已导入", detail: "本次读取 \(count) 条，当前共 \(rules.count) 条。")
         } catch {
-            notice = .init(kind: .error, title: "净化规则导入失败", detail: error.localizedDescription)
+            present(error, title: "净化规则导入失败")
         }
     }
 
     func importRemoteURL(_ value: String) async { await importText(value) }
 
     func importText(_ value: String) async {
+        let epoch = BackupRuntimeState.generation
         do {
             let input = try RuleImportInput.parse(value, kind: "replaceRule")
             let data: Data
@@ -70,11 +111,12 @@ final class ReplaceRuleLibraryModel: ObservableObject {
                 if let response = response as? HTTPURLResponse, !(200...299).contains(response.statusCode) { throw URLError(.badServerResponse) }
                 data = body
             }
+            guard epoch == BackupRuntimeState.generation, !BackupRuntimeState.isRestoring else { return }
             let incoming = try importer.decode(data)
             let updated = importer.merge(incoming, into: rules)
             try await saveRules(updated)
             notice = .init(kind: .success, title: "净化规则已导入", detail: "本次读取 \(incoming.count) 条，当前共 \(rules.count) 条。")
-        } catch { notice = .init(kind: .error, title: "净化规则导入失败", detail: error.localizedDescription) }
+        } catch { present(error, title: "净化规则导入失败") }
     }
 
     func newRule(copying original: ReplaceRule? = nil) -> ReplaceRule {
@@ -133,12 +175,13 @@ final class ReplaceRuleLibraryModel: ObservableObject {
             try await saveRules(updated)
             return true
         } catch {
-            notice = .init(kind: .error, title: "净化规则保存失败", detail: error.localizedDescription)
+            present(error, title: "净化规则保存失败")
             return false
         }
     }
 
     private func saveRules(_ updated: [ReplaceRule]) async throws {
+        guard !BackupRuntimeState.isRestoring else { throw BackupRestoreInProgressError() }
         rules = updated
         saveGeneration &+= 1
         let generation = saveGeneration
@@ -158,5 +201,12 @@ final class ReplaceRuleLibraryModel: ObservableObject {
         let result = await task.value
         if saveGeneration == generation { saveTask = nil }
         try result.get()
+    }
+
+    /// Restore rejections are not user-visible failures: the backup screen owns
+    /// the UI while the stores are replaced.
+    private func present(_ error: Error, title: String) {
+        guard !(error is BackupRestoreInProgressError) else { return }
+        notice = .init(kind: .error, title: title, detail: error.localizedDescription)
     }
 }

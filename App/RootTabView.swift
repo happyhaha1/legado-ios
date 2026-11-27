@@ -182,7 +182,9 @@ private struct BookshelfView: View {
             ?? BookGroup(groupId: BookGroup.idAll, groupName: "全部")
     }
 
-    private var displayedBooks: [Book] { library.books(in: selectedGroup, defaultSort: bookshelfSort) }
+    private var displayedBooks: [Book] {
+        library.books(in: selectedGroup, smartGroup: library.smartGroup, defaultSort: bookshelfSort)
+    }
 
     private var recentBook: Book? {
         displayedBooks.filter(BookReadingPresentation.hasStarted)
@@ -342,7 +344,9 @@ private struct BookshelfView: View {
     private var bookshelfSummary: some View {
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(selectedGroupID == BookGroup.idAll ? "全部书籍" : selectedGroup.groupName)
+                Text(library.smartGroup == .all
+                     ? (selectedGroupID == BookGroup.idAll ? "全部书籍" : selectedGroup.groupName)
+                     : "\(selectedGroup.groupName) · \(library.smartGroup.title)")
                     .font(.title3.bold())
                     .accessibilityAddTraits(.isHeader)
                 Text("\(displayedBooks.count)本")
@@ -463,6 +467,19 @@ private struct BookshelfView: View {
     private var bookshelfGroups: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 24) {
+                Menu {
+                    Picker("阅读状态", selection: Binding(get: { library.smartGroup }, set: { library.selectSmartGroup($0) })) {
+                        ForEach(BookshelfSmartGroup.allCases, id: \.self) { group in
+                            Label("\(group.title)（\(library.smartGroupCounts[group, default: 0])）", systemImage: group.systemImage)
+                                .tag(group)
+                        }
+                    }
+                } label: {
+                    Label(library.smartGroup.title, systemImage: library.smartGroup.systemImage)
+                        .font(.subheadline.weight(.semibold))
+                        .frame(minHeight: 44)
+                }
+                .accessibilityIdentifier("bookshelf.readingState")
                 ForEach(library.visibleGroups) { group in
                     Button(group.groupName) { selectedGroupID = group.id }
                         .font(.subheadline.weight(selectedGroupID == group.id ? .semibold : .regular))
@@ -1495,6 +1512,8 @@ private struct SearchBookRow: View {
 
 private struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.backupRestoreHooks) private var backupRestoreHooks
+    @Environment(\.backupRestoreDidComplete) private var backupRestoreDidComplete
     @AppStorage("themeMode") private var themeMode = "0"
     @ScaledMetric(relativeTo: .body) private var rowHeight = 52
 
@@ -1508,8 +1527,14 @@ private struct SettingsView: View {
                         readingSection
                         rulesSection
                         settingSection("文件与存储") {
-                            settingLink("文件管理", icon: "folder", showsSeparator: false) {
+                            settingLink("文件管理", icon: "folder") {
                                 FileManagementView()
+                            }
+                            settingLink("离线下载", icon: "arrow.down.circle") { OfflineDownloadView() }
+                            if let backupRestoreHooks {
+                                settingLink("备份与恢复", icon: "externaldrive", showsSeparator: false) {
+                                    BackupRestoreView(hooks: backupRestoreHooks, onRestored: backupRestoreDidComplete)
+                                }
                             }
                         }
                         supportSection

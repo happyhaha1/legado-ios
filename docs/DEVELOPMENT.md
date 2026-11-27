@@ -62,6 +62,16 @@ sh scripts/self-check.sh
 
 阅读器测试在 Xcode 选择 `LegadoReaderTests` / `LegadoReaderUITests` Scheme 和具体模拟器运行。联网书源测试需要显式配置对应环境变量，默认核心回归主要采用自造响应，不能将其通过解读为所有线上书源均可用。
 
+CI 使用 `.github/workflows/ci.yml`，分为核心回归、模拟器编译和关键 UI 链路。`scripts/ci-select-xcode.sh` 选择已安装且 iPhoneSimulator SDK 至少为 27.1 的最高版本 Xcode；仓库基线为 Xcode 27.2 / iOS 27.2 SDK。SDK 27.1 是编译所需的最低版本，运行时可用性判断无法代替它。托管 runner 未安装兼容 Xcode 时会明确失败，需要更新镜像或使用有兼容 Xcode 的 runner。失败日志与结果包保存在 `.ci/` 并上传为工作流附件。
+
+本地可用 `scripts/ci-local.sh core`、`scripts/ci-local.sh compile` 和 `scripts/ci-local.sh ui` 分别执行。UI 脚本自行启动并清理本地搜索、订阅夹具服务，覆盖搜索到正文、本章评论、订阅导入以及跨章位置恢复。章节边界用例通过 Debug 专用的 `-uiAutomationLocalBookImport` 和 `LEGADO_UI_LOCAL_BOOK_TEXT` 调用真实本地导入流程，不依赖系统 Files 的最近使用状态。
+
+备份从「我的 → 文件与存储 → 备份与恢复」进入。归档包含书架与进度、书源、订阅、规则、书签、阅读记录、本地书籍及阅读外观；登录信息、设备缓存和离线下载内容保留在设备。恢复先验证 ZIP 路径、大小、摘要和格式，再在写入隔离期间提交数据并重载模型。WebDAV 密码保存在 Keychain，服务器地址与目录在本机设置中保存。
+
+「其他设置 → 翻页性能」记录当前设备上的输入至 Metal drawable 实际呈现、呈现帧间隔、准备耗时与缓存命中，汇总保留有限样本并可导出 JSON。drawable 未提供有效呈现时间时显示不可用，不以 CPU 完成时间代替；模拟器数据用于定位问题，不能据此宣称真机帧率或触屏至显示的端到端时延。
+
+简繁转换仅改变显示文本，正文文件和已存进度、书签、备注继续使用原文 UTF-16 位置。书架的「已读完」依赖真正到达末页或正文末端的记录，进入最后一章不会直接完成；来源追加章节后会重新归入「在读」。
+
 书源、本地 TXT / EPUB 和阅读字体的文件选择回归需要先在已启动的测试模拟器中准备文件共享应用（将下方 UUID 换成实际值）：
 
 ```sh

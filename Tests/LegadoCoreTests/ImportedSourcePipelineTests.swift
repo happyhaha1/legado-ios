@@ -32,6 +32,8 @@ struct ImportedSourcePipelineTests {
         #expect(report.sampleBookName == "第二本")
         #expect(report.sampleChapterTitle == "第一章")
         #expect(report.contentPreview == "导入后正文解析成功")
+        #expect(report.contentCharacterCount == "导入后正文解析成功".count)
+        #expect(report.firstFailureCategory == nil)
         #expect(saved.additionalFields["ruleContent"]?["future"] == .bool(true))
     }
 

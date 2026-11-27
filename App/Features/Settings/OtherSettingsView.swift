@@ -53,6 +53,9 @@ struct OtherSettingsView: View {
                 NavigationLink {
                     DiagnosticLogView()
                 } label: { Label("日志与诊断", systemImage: "doc.text.magnifyingglass") }
+                NavigationLink {
+                    ReaderPerformanceView()
+                } label: { Label("翻页性能", systemImage: "speedometer") }
             } header: { Text("诊断") } footer: {
                 Text("日志仅保存在本机，最多保留 500 条。网络日志不记录请求正文与 Header，URL 查询参数和常见凭据会隐藏。")
             }

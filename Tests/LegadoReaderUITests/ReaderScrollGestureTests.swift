@@ -334,25 +334,33 @@ final class ReaderScrollGestureTests: XCTestCase {
         try exercisePagedReading(mode: "0", fontSize: "40")
     }
 
+    /// Three chapters of 60 identical lines each: the same shape the removed
+    /// system Files fixture provided, but produced inside the app so the test
+    /// never depends on the Files browse folders of a pre-provisioned simulator.
+    private static let pagingFixtureText: String = {
+        let paragraphs = String(repeating: "潮水退去，灯塔下面露出了通向岸边的小路。\n", count: 60)
+        return ["第一章 雨夜", "第二章 灯塔", "第三章 天明"]
+            .map { $0 + "\n" + paragraphs }
+            .joined(separator: "\n")
+    }()
+
     func testCoverTapAcrossChapterBoundaryShowsHeadingOnFirstPage() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-uiDemo", "-uiDemoTab", "settings", "-uiDemoFiles",
+        // -defaultHomePage pins the shelf tab through the argument domain, so a
+        // default home page left over from another test cannot move the launch.
+        app.launchArguments = ["-uiDemo", "-uiAutomationLocalBookImport", "-defaultHomePage", "bookshelf",
                                "-pageAnim", "0", "-themeMode", "1", "-titleMode", "0", "-tipFooterRight", "4", "-textSize", "20"]
+        app.launchEnvironment["LEGADO_UI_LOCAL_BOOK_TEXT"] = Self.pagingFixtureText
         app.launch()
-        app.navigationBars["文件管理"].buttons["更多"].tap()
-        app.buttons["导入 TXT / EPUB"].firstMatch.tap()
-        let browse = app.tabBars.buttons.matching(NSPredicate(format: "label IN %@", ["Browse", "浏览"])).firstMatch
-        if browse.exists && !browse.isSelected { browse.tap() }
-        openImportFixtureFolder(in: app)
-        let file = app.collectionViews["File View"].cells.matching(NSPredicate(format: "label BEGINSWITH %@", "TXT-Paging")).firstMatch
-        file.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap()
-        let open = app.buttons.matching(NSPredicate(format: "label IN %@", ["Open", "打开", "Import", "导入"])).firstMatch
-        if open.exists { open.tap() }
-        let book = app.buttons.matching(NSPredicate(
-            format: "label BEGINSWITH %@ AND label CONTAINS %@", "TXT-Paging", "书架："
-        )).firstMatch
-        XCTAssertTrue(book.waitForExistence(timeout: 10))
+        // The app imports the inline TXT through the real local-book pipeline
+        // (LocalBookService chapter split plus a shelf entry) at launch.
+        // The shelf row is a label on the demo shelf and a button on the file
+        // screens; both carry the imported book title.
+        let textBook = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "TXT-Paging")).firstMatch
+        let buttonBook = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "TXT-Paging")).firstMatch
+        let book = textBook.waitForExistence(timeout: 30) ? textBook : buttonBook
+        XCTAssertTrue(book.waitForExistence(timeout: 10), app.debugDescription)
         book.tap()
         let body = app.textViews["reader.text"]
         XCTAssertTrue(body.waitForExistence(timeout: 20))

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 final class SourceDebugViewModel: ObservableObject {
@@ -8,6 +9,7 @@ final class SourceDebugViewModel: ObservableObject {
 
     private let debugger: BookSourceDebugger
     private var task: Task<Void, Never>?
+    private var runID = UUID()
 
     init(debugger: BookSourceDebugger = .init()) {
         self.debugger = debugger
@@ -19,20 +21,35 @@ final class SourceDebugViewModel: ObservableObject {
         let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty else { return }
         task?.cancel()
+        let id = UUID()
+        runID = id
         isRunning = true
         report = nil
         task = Task { [debugger] in
             let value = await debugger.run(source: source, keyword: keyword)
-            guard !Task.isCancelled else { return }
+            guard runID == id else { return }
             report = value
             isRunning = false
+            task = nil
         }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        runID = UUID()
+        isRunning = false
     }
 }
 
 struct SourceDebugView: View {
     let source: BookSource
     @StateObject private var model = SourceDebugViewModel()
+    @State private var exportFormat: SourceDiagnosticFormat?
+    @State private var exportDocument: SourceDiagnosticFileDocument?
+    @State private var exportFilename = ""
+    @State private var isExporting = false
+    @State private var exportError: String?
 
     var body: some View {
         ScrollView {
@@ -48,6 +65,63 @@ struct SourceDebugView: View {
         .background(ReadingTheme.canvas)
         .navigationTitle("书源调试")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        export(.json)
+                    } label: {
+                        Label(SourceDiagnosticFormat.json.title, systemImage: "curlybraces")
+                    }
+                    Button {
+                        export(.text)
+                    } label: {
+                        Label(SourceDiagnosticFormat.text.title, systemImage: "doc.plaintext")
+                    }
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .accessibilityLabel("导出调试报告")
+                .disabled(model.report == nil)
+            }
+        }
+        .fileExporter(
+            isPresented: $isExporting,
+            document: exportDocument,
+            contentType: exportFormat == .json ? .json : .plainText,
+            defaultFilename: exportFilename
+        ) { _ in
+            exportDocument = nil
+            exportFormat = nil
+        }
+        .alert("无法导出报告", isPresented: Binding(
+            get: { exportError != nil },
+            set: { if !$0 { exportError = nil } }
+        )) {
+            Button("好", role: .cancel) { exportError = nil }
+        } message: {
+            Text(exportError ?? "")
+        }
+    }
+
+    private func export(_ format: SourceDiagnosticFormat) {
+        guard let report = model.report else { return }
+        let exporter = SourceDiagnosticExporter()
+        let diagnostic = exporter.report(for: report, source: source)
+        do {
+            let text = try exporter.export(diagnostic, format: format)
+            exportDocument = SourceDiagnosticFileDocument(text: text)
+            exportFilename = SourceDiagnosticExporter.filename(
+                kind: .bookSource,
+                sourceName: diagnostic.sourceName,
+                format: format,
+                date: diagnostic.generatedAt
+            )
+            exportFormat = format
+            isExporting = true
+        } catch {
+            exportError = error.localizedDescription
+        }
     }
 
     private var introCard: some View {
@@ -97,6 +171,10 @@ struct SourceDebugView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("停止") { model.cancel() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityHint("取消当前调试，未完成的阶段不会写入书源")
             }
         }
     }
@@ -104,15 +182,40 @@ struct SourceDebugView: View {
     @ViewBuilder
     private func reportView(_ report: BookSourceDebugReport) -> some View {
         ReadingCard {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(report.passed ? "完整链路通过" : "发现兼容问题").font(.headline)
-                    Text(report.passed ? "该样本已成功读取到正文" : "展开失败阶段查看规则诊断")
-                        .font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(statusTitle(report)).font(.headline)
+                        Text(statusDetail(report)).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: statusIcon(report))
+                        .font(.title2).foregroundStyle(statusColor(report))
                 }
-                Spacer()
-                Image(systemName: report.passed ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                    .font(.title2).foregroundStyle(report.passed ? .green : .orange)
+                HStack(spacing: 14) {
+                    Label("\(report.elapsedMilliseconds) ms", systemImage: "timer")
+                        .font(.caption2.monospacedDigit())
+                    if report.contentCharacterCount > 0 {
+                        Label("正文 \(report.contentCharacterCount) 字", systemImage: "text.alignleft")
+                            .font(.caption2.monospacedDigit())
+                    }
+                }
+                .foregroundStyle(.secondary)
+                if !report.passed, let category = report.firstFailureCategory {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: category.systemImage)
+                            .font(.caption)
+                            .foregroundStyle(statusColor(report))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(category.title).font(.caption.bold())
+                            Text(recoveryHint(for: report, category: category))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(statusColor(report).opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                }
             }
         }
         VStack(spacing: 10) {
@@ -128,6 +231,35 @@ struct SourceDebugView: View {
                 }
             }
         }
+    }
+
+    private func statusTitle(_ report: BookSourceDebugReport) -> String {
+        if report.cancelled { return "调试已取消" }
+        return report.passed ? "完整链路通过" : "发现兼容问题"
+    }
+
+    private func statusDetail(_ report: BookSourceDebugReport) -> String {
+        if report.cancelled { return "已停止，未完成的阶段不会写入书源，可直接重新运行" }
+        if report.passed { return "该样本已成功读取到正文，可导出报告留档" }
+        if let category = report.firstFailureCategory { return "\(category.title)，展开阶段查看诊断" }
+        return "展开失败阶段查看规则诊断"
+    }
+
+    private func statusIcon(_ report: BookSourceDebugReport) -> String {
+        if report.cancelled { return "stop.circle.fill" }
+        return report.passed ? "checkmark.seal.fill" : "exclamationmark.triangle.fill"
+    }
+
+    private func statusColor(_ report: BookSourceDebugReport) -> Color {
+        if report.cancelled { return .secondary }
+        return report.passed ? .green : .orange
+    }
+
+    private func recoveryHint(for report: BookSourceDebugReport, category: SourceDiagnosticCategory) -> String {
+        guard let step = report.steps.first(where: { $0.diagnosticCategory == category }) else {
+            return category.recoveryHint(stageTitle: "该")
+        }
+        return category.recoveryHint(stageTitle: step.stage.title)
     }
 }
 
@@ -380,13 +512,11 @@ private struct DebugStepCard: View {
 
     var body: some View {
         DisclosureGroup {
-            if step.diagnostics.isEmpty {
-                Text("该阶段没有规则诊断。")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, 8)
-            } else {
-                VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 9) {
+                if step.diagnostics.isEmpty {
+                    Text("该阶段没有规则诊断。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
                     ForEach(step.diagnostics) { diagnostic in
                         VStack(alignment: .leading, spacing: 2) {
                             Text(diagnostic.message).font(.caption)
@@ -394,9 +524,14 @@ private struct DebugStepCard: View {
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 8)
+                if let category = step.diagnosticCategory {
+                    Label(category.recoveryHint(stageTitle: step.stage.title), systemImage: "lightbulb")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 8)
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: icon)
@@ -406,6 +541,11 @@ private struct DebugStepCard: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(step.stage.title).font(.subheadline.bold())
                     Text(step.summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    if let category = step.diagnosticCategory {
+                        Text(category.title)
+                            .font(.caption2.bold())
+                            .foregroundStyle(color)
+                    }
                 }
                 Spacer()
                 if step.elapsedMilliseconds > 0 {
@@ -435,5 +575,27 @@ private struct DebugStepCard: View {
         case .failed: "xmark"
         case .skipped: "forward.end"
         }
+    }
+}
+
+/// Shared export document for book source and RSS debug reports.
+struct SourceDiagnosticFileDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json, .plainText] }
+
+    var text: String
+
+    init(text: String) {
+        self.text = text
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        text = String(decoding: data, as: UTF8.self)
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: Data(text.utf8))
     }
 }

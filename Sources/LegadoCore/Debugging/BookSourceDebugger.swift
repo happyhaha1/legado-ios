@@ -56,16 +56,26 @@ public struct BookSourceDebugReport: Codable, Sendable {
     public var sampleBookName: String?
     public var sampleChapterTitle: String?
     public var contentPreview: String?
+    public var elapsedMilliseconds: Int
+    public var contentCharacterCount: Int
 
     public var passed: Bool {
         !steps.contains { $0.status == .failed }
             && steps.contains { $0.stage == .content && $0.status != .skipped }
     }
 
-    public init(sourceID: String, keyword: String, steps: [SourceDebugStep] = []) {
+    public init(
+        sourceID: String,
+        keyword: String,
+        steps: [SourceDebugStep] = [],
+        elapsedMilliseconds: Int = 0,
+        contentCharacterCount: Int = 0
+    ) {
         self.sourceID = sourceID
         self.keyword = keyword
         self.steps = steps
+        self.elapsedMilliseconds = elapsedMilliseconds
+        self.contentCharacterCount = contentCharacterCount
     }
 }
 
@@ -79,6 +89,14 @@ public struct BookSourceDebugger: Sendable {
     }
 
     public func run(source: BookSource, keyword: String) async -> BookSourceDebugReport {
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var report = await performRun(source: source, keyword: keyword)
+        let milliseconds = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1_000)
+        report.elapsedMilliseconds = max(milliseconds, 0)
+        return report
+    }
+
+    private func performRun(source: BookSource, keyword: String) async -> BookSourceDebugReport {
         let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         var report = BookSourceDebugReport(sourceID: source.id, keyword: keyword)
         let missing = missingConfiguration(source)
@@ -94,9 +112,17 @@ public struct BookSourceDebugger: Sendable {
             appendSkipped(after: .configuration, to: &report, reason: "请输入调试关键词")
             return report
         }
+        guard !Task.isCancelled else {
+            appendCancelled(after: .configuration, to: &report)
+            return report
+        }
 
         let searchStart = ProcessInfo.processInfo.systemUptime
         let search = await searchService.search(keyword: keyword, page: 1, source: source)
+        guard !Task.isCancelled else {
+            appendCancelled(after: .configuration, to: &report)
+            return report
+        }
         let searchStep = step(
             stage: .search,
             hasOutput: !search.books.isEmpty,
@@ -113,6 +139,10 @@ public struct BookSourceDebugger: Sendable {
 
         let detailStart = ProcessInfo.processInfo.systemUptime
         let detail = await bookService.loadDetail(searchBook: searchBook, source: source)
+        guard !Task.isCancelled else {
+            appendCancelled(after: .search, to: &report)
+            return report
+        }
         report.steps.append(step(
             stage: .detail,
             hasOutput: !detail.book.name.isEmpty,
@@ -123,6 +153,10 @@ public struct BookSourceDebugger: Sendable {
 
         let tocStart = ProcessInfo.processInfo.systemUptime
         let toc = await bookService.loadChapters(book: detail.book, source: source, maxPages: 5)
+        guard !Task.isCancelled else {
+            appendCancelled(after: .detail, to: &report)
+            return report
+        }
         report.steps.append(step(
             stage: .toc,
             hasOutput: !toc.chapters.isEmpty,
@@ -145,7 +179,12 @@ public struct BookSourceDebugger: Sendable {
             nextChapterURL: next,
             maxPages: 5
         )
+        guard !Task.isCancelled else {
+            appendCancelled(after: .toc, to: &report)
+            return report
+        }
         let cleaned = content.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        report.contentCharacterCount = cleaned.count
         report.contentPreview = cleaned.isEmpty ? nil : String(cleaned.prefix(240))
         report.steps.append(step(
             stage: .content,
@@ -173,6 +212,15 @@ public struct BookSourceDebugger: Sendable {
         diagnostics: [RuleDiagnostic],
         started: TimeInterval
     ) -> SourceDebugStep {
+        var diagnostics = diagnostics
+        if !hasOutput, diagnostics.isEmpty {
+            diagnostics = [.init(
+                severity: .warning,
+                code: "\(stage.rawValue).empty",
+                message: summary,
+                rule: ""
+            )]
+        }
         let containsError = diagnostics.contains { $0.severity == .error }
         let status: SourceDebugStatus = if !hasOutput {
             .failed
@@ -189,6 +237,20 @@ public struct BookSourceDebugger: Sendable {
             elapsedMilliseconds: max(milliseconds, 0),
             diagnostics: diagnostics
         )
+    }
+
+    private func appendCancelled(after stage: SourceDebugStage, to report: inout BookSourceDebugReport) {
+        guard let index = SourceDebugStage.allCases.firstIndex(of: stage) else { return }
+        for remaining in SourceDebugStage.allCases.dropFirst(index + 1) {
+            report.steps.append(.init(
+                stage: remaining,
+                status: .skipped,
+                summary: "调试已取消",
+                diagnostics: [
+                    .init(severity: .warning, code: "debug.cancelled", message: "调试已取消", rule: "")
+                ]
+            ))
+        }
     }
 
     private func appendSkipped(after stage: SourceDebugStage, to report: inout BookSourceDebugReport, reason: String) {

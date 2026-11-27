@@ -63,6 +63,7 @@ final class ReadingActivityModel: ObservableObject {
     }
 
     func load() async {
+        guard !BackupRuntimeState.isRestoring else { return }
         let bookmarkGeneration = bookmarkSaveGeneration
         let recordGeneration = recordSaveGeneration
         do {
@@ -79,7 +80,51 @@ final class ReadingActivityModel: ObservableObject {
                 persistedRecords = loadedRecords
             }
         } catch {
-            errorMessage = error.localizedDescription
+            present(error)
+        }
+    }
+
+    /// Settles queued writes and drops reading sessions before the backup
+    /// service replaces the database and JSON files, so a timer that resumes
+    /// afterwards cannot record stale reading time.
+    func prepareForRestore() async {
+        // A settled save must not roll the visible rows back over restored data
+        // if it fails after the flag is set.
+        bookmarkSaveGeneration &+= 1
+        recordSaveGeneration &+= 1
+        sessions.removeAll()
+        if let bookmarkSaveTask { await bookmarkSaveTask.value }
+        bookmarkSaveTask = nil
+        if let recordSaveTask { await recordSaveTask.value }
+        recordSaveTask = nil
+    }
+
+    /// Force-reloads bookmarks and reading history after a restore so rows the
+    /// backup removed disappear even though both lists were already populated.
+    func reloadAfterRestore() async {
+        let bookmarkGeneration = bookmarkSaveGeneration
+        let recordGeneration = recordSaveGeneration
+        do {
+            async let storedBookmarks = repository.loadBookmarks()
+            async let storedRecords = repository.loadReadRecords()
+            let loadedBookmarks = try await storedBookmarks
+            let loadedRecords = try await storedRecords
+            guard bookmarkGeneration == bookmarkSaveGeneration,
+                  recordGeneration == recordSaveGeneration else { return }
+            bookmarks = service.sortedBookmarks(loadedBookmarks)
+            persistedBookmarks = bookmarks
+            readRecords = loadedRecords
+            persistedRecords = loadedRecords
+            sessions.removeAll()
+            errorMessage = nil
+        } catch {
+            guard bookmarkGeneration == bookmarkSaveGeneration,
+                  recordGeneration == recordSaveGeneration else { return }
+            bookmarks = []
+            persistedBookmarks = []
+            readRecords = []
+            persistedRecords = []
+            present(error)
         }
     }
 
@@ -121,10 +166,12 @@ final class ReadingActivityModel: ObservableObject {
     }
 
     func beginReading(_ book: Book, now: Date = Date()) {
+        guard !BackupRuntimeState.isRestoring else { return }
         sessions[book.bookUrl] = sessions[book.bookUrl] ?? now
     }
 
     func checkpoint(_ book: Book, now: Date = Date()) async {
+        guard !BackupRuntimeState.isRestoring else { return }
         guard let start = sessions[book.bookUrl] else {
             sessions[book.bookUrl] = now
             return
@@ -154,6 +201,7 @@ final class ReadingActivityModel: ObservableObject {
     func clearError() { errorMessage = nil }
 
     private func record(book: Book, elapsed: TimeInterval, now: Date) async {
+        guard !BackupRuntimeState.isRestoring else { return }
         let milliseconds = Int64(max(elapsed, 0) * 1_000)
         guard milliseconds > 0 else { return }
         let updated = service.addingReadTime(
@@ -171,6 +219,7 @@ final class ReadingActivityModel: ObservableObject {
     // Publish each change before suspension, and serialize full-snapshot writes
     // so rapid edits cannot overwrite one another or resurrect deleted history.
     private func persistBookmarks(_ updated: [Bookmark]) async {
+        guard !BackupRuntimeState.isRestoring else { return }
         bookmarks = service.sortedBookmarks(updated)
         bookmarkSaveGeneration &+= 1
         let generation = bookmarkSaveGeneration
@@ -192,6 +241,7 @@ final class ReadingActivityModel: ObservableObject {
     }
 
     private func persistRecords(_ updated: [ReadRecord], preserveOnFailure: Bool = false) async {
+        guard !BackupRuntimeState.isRestoring else { return }
         readRecords = updated
         recordSaveGeneration &+= 1
         let generation = recordSaveGeneration
@@ -210,6 +260,13 @@ final class ReadingActivityModel: ObservableObject {
         recordSaveTask = save
         await save.value
         if recordSaveGeneration == generation { recordSaveTask = nil }
+    }
+
+    /// Restore rejections are not user-visible failures: the backup screen owns
+    /// the UI while the stores are replaced.
+    private func present(_ error: Error) {
+        guard !(error is BackupRestoreInProgressError) else { return }
+        errorMessage = error.localizedDescription
     }
 
     private func excerpt(_ content: String, around position: Int) -> String {

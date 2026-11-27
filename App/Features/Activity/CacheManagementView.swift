@@ -36,6 +36,11 @@ private final class CacheManagementModel: ObservableObject {
 
 struct CacheManagementView: View {
     @StateObject private var model = CacheManagementModel()
+    @ObservedObject private var downloads = OfflineDownloadCenter.shared
+
+    private var offlineBytes: Int {
+        downloads.tasks.reduce(0) { $0 + $1.downloadedBytes }
+    }
 
     var body: some View {
         List {
@@ -45,11 +50,51 @@ struct CacheManagementView: View {
                 Text("阅读网络章节后自动落盘，预加载数量可配置。缓存上限可在“其他设置 → 网络与缓存设置”调整，超限时优先清理最久未读取的章节。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            Section("离线下载") {
+                NavigationLink {
+                    OfflineDownloadView(center: downloads)
+                } label: {
+                    HStack {
+                        Label("下载任务", systemImage: "arrow.down.circle")
+                        Spacer()
+                        Text("\(downloads.tasks.count) 本")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if downloads.tasks.isEmpty {
+                    Text("在书籍详情页选择“缓存接下来 10 章”或“缓存剩余章节”后，下载进度会显示在这里。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    ForEach(downloads.tasks) { task in
+                        NavigationLink {
+                            OfflineDownloadTaskView(bookURL: task.id, center: downloads)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(task.bookName)
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+                                Text(task.statusDescription)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                ProgressView(value: task.progress)
+                                    .tint(task.failedCount > 0 ? .orange : ReadingTheme.accent)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                    ReadingLabeledContent("离线正文占用", value: ByteCountFormatter.string(fromByteCount: Int64(offlineBytes), countStyle: .file))
+                }
+            }
             Section {
                 Button("清空章节缓存", systemImage: "trash", role: .destructive) {
-                    Task { await model.clear() }
+                    Task {
+                        await model.clear()
+                        await downloads.cacheCleared()
+                    }
                 }
-                .disabled(model.entries == 0 || model.isWorking)
+                .disabled(model.entries == 0 || model.isWorking || downloads.isRestoring)
+            } footer: {
+                Text("清空会删除所有已下载的章节正文，并暂停离线下载任务以便重新选择。")
             }
         }
         .navigationTitle("缓存管理")

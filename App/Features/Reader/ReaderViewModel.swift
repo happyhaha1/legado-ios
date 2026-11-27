@@ -101,15 +101,21 @@ final class ReaderViewModel: ObservableObject {
     var hasImageContent: Bool { imageBlocks.contains { if case .image = $0.content { return true }; return false } }
     var imageSource: BookSource { source ?? BookSource(bookSourceUrl: book.origin, bookSourceName: book.originName) }
 
+    private var allowsBareImageURLs: Bool {
+        source?.bookSourceType == 2 || source?.ruleContent?.imageStyle?.uppercased() == "FULL"
+    }
+
     private func updateImageBlocks() {
-        let allowBareURLs = source?.bookSourceType == 2 || source?.ruleContent?.imageStyle?.uppercased() == "FULL"
+        imageBlocks = parsedImageBlocks(in: content, allowBareURLs: allowsBareImageURLs)
+    }
+
+    private func parsedImageBlocks(in content: String, allowBareURLs: Bool) -> [ChapterContentBlock] {
         guard allowBareURLs || content.range(of: "<img", options: .caseInsensitive) != nil
                 || content.range(of: "<mip-img", options: .caseInsensitive) != nil
                 || content.contains("://") else {
-            imageBlocks = []
-            return
+            return []
         }
-        imageBlocks = ChapterImageParser().blocks(in: content,
+        return ChapterImageParser().blocks(in: content,
             baseURL: currentChapter.flatMap { URL(string: $0.baseUrl.isEmpty ? $0.url : $0.baseUrl) },
             allowBareURLs: allowBareURLs)
     }
@@ -123,6 +129,136 @@ final class ReaderViewModel: ObservableObject {
         let result = Self.makeParagraphs(content)
         cachedParagraphs = result
         return result
+    }
+
+    // MARK: Display text conversion (original / 简体 / 繁體)
+
+    /// Bumped whenever the per-book conversion mode changes so views can rebuild
+    /// pagination without touching chapter content or saved positions.
+    @Published private(set) var textConversionRevision = 0
+    private var conversionCache: [ReadingTextConversionResult] = []
+    private var cachedDisplayParagraphs: (text: String, paragraphs: [ReaderParagraph])?
+    private var cachedDisplayImageBlocks: (text: String, allowBareURLs: Bool, blocks: [ChapterContentBlock])?
+
+    /// Per-book conversion applied to *displayed* body text only.
+    var textConversion: ReadingTextConversionMode {
+        book.readConfig?.textConversion ?? .original
+    }
+
+    var textConversionModes: [ReadingTextConversionMode] { ReadingTextConversionMode.allCases }
+
+    /// Converted text plus the display→source UTF-16 mapping. Cached per content
+    /// and mode so paged rendering does not re-run Foundation transforms.
+    func conversion(for content: String) -> ReadingTextConversionResult {
+        let mode = textConversion
+        if let index = conversionCache.firstIndex(where: { $0.mode == mode && $0.source == content }) {
+            let cached = conversionCache.remove(at: index)
+            conversionCache.insert(cached, at: 0)
+            return cached
+        }
+        let result = ReadingTextConverter(mode: mode).convert(content)
+        conversionCache.insert(result, at: 0)
+        if conversionCache.count > 8 { conversionCache.removeLast(conversionCache.count - 8) }
+        return result
+    }
+
+    var displayConversion: ReadingTextConversionResult { conversion(for: content) }
+    var displayContent: String { displayConversion.text }
+
+    var displayParagraphs: [ReaderParagraph] {
+        let text = displayContent
+        if let cachedDisplayParagraphs, cachedDisplayParagraphs.text == text {
+            return cachedDisplayParagraphs.paragraphs
+        }
+        let paragraphs = Self.makeParagraphs(text)
+        cachedDisplayParagraphs = (text, paragraphs)
+        return paragraphs
+    }
+
+    /// Image blocks whose ranges index the converted display text.
+    var displayImageBlocks: [ChapterContentBlock] {
+        let text = displayContent
+        let allowBareURLs = allowsBareImageURLs
+        if let cachedDisplayImageBlocks, cachedDisplayImageBlocks.text == text,
+           cachedDisplayImageBlocks.allowBareURLs == allowBareURLs {
+            return cachedDisplayImageBlocks.blocks
+        }
+        let blocks = parsedImageBlocks(in: text, allowBareURLs: allowBareURLs)
+        cachedDisplayImageBlocks = (text, allowBareURLs, blocks)
+        return blocks
+    }
+
+    /// Saved position (source coordinates) expressed as a display offset.
+    var displayRequestedPosition: Int { displayPosition(forSourcePosition: requestedPosition) }
+
+    func displayPosition(forSourcePosition position: Int) -> Int {
+        displayConversion.displayOffset(forSourceOffset: position)
+    }
+
+    func sourcePosition(forDisplayPosition position: Int) -> Int {
+        displayConversion.sourceOffset(forDisplayOffset: position)
+    }
+
+    func displayRange(forSourceRange range: NSRange) -> NSRange {
+        displayConversion.displayRange(forSourceRange: range)
+    }
+
+    func sourceRange(forDisplayRange range: NSRange) -> NSRange {
+        displayConversion.sourceRange(forDisplayRange: range)
+    }
+
+    /// Conversion for an adjacent chapter/window whose text is handed in directly.
+    func displayContent(for content: String) -> String {
+        conversion(for: content).text
+    }
+
+    func displayPosition(forSourcePosition position: Int, in content: String) -> Int {
+        conversion(for: content).displayOffset(forSourceOffset: position)
+    }
+
+    func sourcePosition(forDisplayPosition position: Int, in content: String) -> Int {
+        conversion(for: content).sourceOffset(forDisplayOffset: position)
+    }
+
+    /// Continuous-scroll chapters with converted bodies and display-space offsets.
+    var displayScrollChapters: [ReaderScrollChapter] {
+        visibleScrollChapters.map(displayScrollChapter)
+    }
+
+    func displayScrollChapter(_ chapter: ReaderScrollChapter) -> ReaderScrollChapter {
+        guard textConversion != .original, !chapter.content.isEmpty else { return chapter }
+        return ReaderScrollChapter(id: chapter.id, title: chapter.title,
+                                   content: displayContent(for: chapter.content),
+                                   error: chapter.error, hasComments: chapter.hasComments)
+    }
+
+    /// Switches the book's display conversion without reloading chapters.
+    ///
+    /// Saved progress, paragraph anchors, and the source text stay in source
+    /// coordinates; `currentDisplayPosition` (a display offset from the reader)
+    /// is translated to source coordinates *before* the mode changes so the same
+    /// character stays under the reader's finger across the switch.
+    /// After the call, re-paginate and scroll to
+    /// `displayPosition(forSourcePosition: requestedPosition)`.
+    @discardableResult
+    func setTextConversion(_ mode: ReadingTextConversionMode, currentDisplayPosition: Int? = nil) -> Book {
+        let sourcePosition = currentDisplayPosition.map(sourcePosition(forDisplayPosition:))
+        var config = book.readConfig ?? BookReadConfig()
+        guard (config.textConversion ?? .original) != mode else {
+            if let sourcePosition { requestedPosition = max(sourcePosition, 0) }
+            return book
+        }
+        config.textConversion = mode == .original ? nil : mode
+        book.readConfig = config
+        if let sourcePosition { requestedPosition = max(sourcePosition, 0) }
+        textConversionRevision &+= 1
+        invalidateDisplayCaches()
+        return book
+    }
+
+    private func invalidateDisplayCaches() {
+        cachedDisplayParagraphs = nil
+        cachedDisplayImageBlocks = nil
     }
     @Published private(set) var requestedPosition: Int
     @Published private(set) var loadedFromCache = false
@@ -199,6 +335,9 @@ final class ReaderViewModel: ObservableObject {
     }
 
     func extendContinuousReading(direction: Int, rules: [ReplaceRule]) async {
+        let restoring = BackupRuntimeState.isRestoring
+        guard !restoring else { return }
+        let restoreGeneration = BackupRuntimeState.generation
         let initialEdge = direction > 0 ? scrollChapters.last?.id : scrollChapters.first?.id
         guard let initialEdge, readableIndex(from: initialEdge, direction: direction) != nil else { return }
         if direction > 0 {
@@ -219,7 +358,8 @@ final class ReaderViewModel: ObservableObject {
             let edge = direction > 0 ? scrollChapters.last?.id : scrollChapters.first?.id
             guard let edge, let index = readableIndex(from: edge, direction: direction) else { return }
             let value = await loadAdjacentChapter(chapters[index], rules: rules)
-            guard revision == scrollRevision, !Task.isCancelled else { return }
+            guard revision == scrollRevision,
+                  BackupRuntimeState.generation == restoreGeneration, !Task.isCancelled else { return }
             // The viewport may have recycled this edge while the request was
             // in flight. Installing its result now would create a chapter gap.
             guard scrollChapters.contains(where: { $0.id == edge }) else { return }
@@ -236,11 +376,13 @@ final class ReaderViewModel: ObservableObject {
 
     func retryContinuousChapter(index: Int, rules: [ReplaceRule]) async {
         guard chapters.indices.contains(index), !scrollRetries.contains(index) else { return }
+        let restoreGeneration = BackupRuntimeState.generation
         let revision = scrollRevision
         scrollRetries.insert(index)
         defer { if revision == scrollRevision { scrollRetries.remove(index) } }
         let value = await loadAdjacentChapter(chapters[index], rules: rules, forceRefresh: true)
-        guard revision == scrollRevision, !Task.isCancelled,
+        guard revision == scrollRevision,
+              BackupRuntimeState.generation == restoreGeneration, !Task.isCancelled,
               let slot = scrollChapters.firstIndex(where: { $0.id == index }) else { return }
         scrollChapters[slot] = .init(id: index, title: value.title, content: value.content, error: value.error,
                                      hasComments: commentsTarget(at: index) != nil)
@@ -401,14 +543,18 @@ final class ReaderViewModel: ObservableObject {
 
     /// A speculative opening reads local data only. Dynamic replacements run when the user opens the book.
     func prepareCachedOpening(rules: [ReplaceRule], speculative: Bool = false) async {
+        let restoring = BackupRuntimeState.isRestoring
+        guard !restoring else { return }
         guard let chapter = currentChapter, let source else { return }
+        let restoreGeneration = BackupRuntimeState.generation
         updateReadingRules(rules)
         guard !speculative || canReuseProcessedContent else { return }
         guard let cached = await contentCoordinator.cachedContent(book: book, chapter: chapter, source: source),
               !Task.isCancelled else { return }
         let rulesAtOpen = readingRules
         let processed = await Self.process(cached.report, book: book, chapter: chapter, rules: rulesAtOpen)
-        guard !Task.isCancelled, rulesAtOpen == readingRules, let stamp = cached.stamp, chapterCache.isCurrent(stamp) else { return }
+        guard !Task.isCancelled, BackupRuntimeState.generation == restoreGeneration,
+              rulesAtOpen == readingRules, let stamp = cached.stamp, chapterCache.isCurrent(stamp) else { return }
         display(processed, diagnostics: cached.report.diagnostics, cached: true)
         initialContentStamp = stamp
         rememberPrepared(processed, chapter: chapter, stamp: stamp)
@@ -438,9 +584,12 @@ final class ReaderViewModel: ObservableObject {
     }
 
     func load(rules: [ReplaceRule], forceRefresh: Bool = false, prefetchNextChapter: Bool = true) async {
+        let restoring = BackupRuntimeState.isRestoring
+        guard !restoring else { return }
         guard let chapter = currentChapter, !isLoading else { return }
         let requestedIndex = currentIndex
         let requestedGeneration = chapterLoadGeneration
+        let restoreGeneration = BackupRuntimeState.generation
         if let stamp = initialContentStamp {
             initialContentStamp = nil
             if !chapterCache.isCurrent(stamp) || readingRules != (usesReplaceRules ? rules : []) {
@@ -475,7 +624,8 @@ final class ReaderViewModel: ObservableObject {
         var stamp: ChapterContentStamp?
         if sourceCacheNeedsInvalidation {
             await contentCoordinator.invalidate(bookURL: book.bookUrl)
-            guard requestedGeneration == chapterLoadGeneration, !Task.isCancelled else { return }
+            guard requestedGeneration == chapterLoadGeneration,
+                  BackupRuntimeState.generation == restoreGeneration, !Task.isCancelled else { return }
             sourceCacheNeedsInvalidation = false
         }
         if let demoChapterContent {
@@ -493,7 +643,8 @@ final class ReaderViewModel: ObservableObject {
             if !forceRefresh, let cached = await contentCoordinator.cachedContent(book: book, chapter: chapter, source: source) {
                 result = cached
             } else {
-                guard requestedGeneration == chapterLoadGeneration, !Task.isCancelled else { return }
+                guard requestedGeneration == chapterLoadGeneration,
+                      BackupRuntimeState.generation == restoreGeneration, !Task.isCancelled else { return }
                 isWaitingForSource = true
                 if let pending {
                     cancelPreload(keeping: [chapter.url])
@@ -520,9 +671,11 @@ final class ReaderViewModel: ObservableObject {
                 ])
             }
         }
-        guard requestedGeneration == chapterLoadGeneration, !Task.isCancelled else { return }
+        guard requestedGeneration == chapterLoadGeneration,
+              BackupRuntimeState.generation == restoreGeneration, !Task.isCancelled else { return }
         let processed = await Self.process(report, book: book, chapter: chapter, rules: usesReplaceRules ? rules : [])
-        guard requestedGeneration == chapterLoadGeneration, !Task.isCancelled else { return }
+        guard requestedGeneration == chapterLoadGeneration,
+              BackupRuntimeState.generation == restoreGeneration, !Task.isCancelled else { return }
         display(processed, diagnostics: report.diagnostics, cached: fromCache)
         if let stamp, report.diagnostics.isEmpty { rememberPrepared(processed, chapter: chapter, stamp: stamp) }
         if !content.isEmpty, !diagnostics.contains(where: { $0.severity == .error }) {
@@ -558,6 +711,7 @@ final class ReaderViewModel: ObservableObject {
         prepareAdjacentWindows()
         let requestedIndex = currentIndex
         let requestedGeneration = chapterLoadGeneration
+        let restoreGeneration = BackupRuntimeState.generation
         let previousIndex = previousLoadedIndex
         let nextIndex = continuationLoadedIndex
         let needsPrevious = previousIndex != nil && !isPreviousWindowReady
@@ -570,14 +724,16 @@ final class ReaderViewModel: ObservableObject {
             ? loadAdjacentChapter(chapters[nextIndex!], rules: rules)
             : nil
         let resolvedNext = await nextValue
-        guard requestedGeneration == chapterLoadGeneration, requestedIndex == currentIndex, !Task.isCancelled else { return }
+        guard requestedGeneration == chapterLoadGeneration, requestedIndex == currentIndex,
+              BackupRuntimeState.generation == restoreGeneration, !Task.isCancelled else { return }
         if continuationLoadedIndex == nextIndex, needsNext {
             continuationTitle = resolvedNext?.title ?? nextIndex.map { chapters[$0].title } ?? ""
             continuationContent = resolvedNext?.content ?? ""
             isContinuationWindowReady = true
         }
         let resolvedPrevious = await previousValue
-        guard requestedGeneration == chapterLoadGeneration, requestedIndex == currentIndex, !Task.isCancelled else { return }
+        guard requestedGeneration == chapterLoadGeneration, requestedIndex == currentIndex,
+              BackupRuntimeState.generation == restoreGeneration, !Task.isCancelled else { return }
         if previousLoadedIndex == previousIndex, needsPrevious {
             previousTitle = resolvedPrevious?.title ?? previousIndex.map { chapters[$0].title } ?? ""
             previousContent = resolvedPrevious?.content ?? ""
@@ -638,6 +794,9 @@ final class ReaderViewModel: ObservableObject {
     }
 
     func nextSpeechContent(rules: [ReplaceRule]) async -> String? {
+        let restoring = BackupRuntimeState.isRestoring
+        guard !restoring else { return nil }
+        let restoreGeneration = BackupRuntimeState.generation
         guard let chapter = nextReadableChapter(after: currentIndex) else { return nil }
         let report: ChapterContentReport
         if let source {
@@ -653,6 +812,7 @@ final class ReaderViewModel: ObservableObject {
             }
         }
         let value = await Self.process(report, book: book, chapter: chapter, rules: usesReplaceRules ? rules : []).content
+        guard BackupRuntimeState.generation == restoreGeneration else { return nil }
         return value.isEmpty ? nil : value
     }
 
