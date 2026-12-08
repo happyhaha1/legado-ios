@@ -1,11 +1,7 @@
 name: CI
 
-# Build requirement: App/Features/Reader/ReaderSupport.swift uses iOS 27.1 SDK
-# symbols unconditionally, so every job needs an Xcode whose iPhoneSimulator SDK
-# is 27.1+ (27.2 preferred). scripts/ci-select-xcode.sh validates that and fails
-# with an actionable message otherwise. A hosted macos-latest image that still
-# lacks such an Xcode will stop at "Select Xcode" by design; the pipeline then
-# needs a runner image or self-hosted machine that provides it.
+# ReaderSupport.swift requires the iOS 27.1 SDK or newer. The xcode-27
+# hosted image provides compatible SDKs, and ci-select-xcode.sh picks the newest.
 
 on:
   push:
@@ -23,7 +19,7 @@ concurrency:
 jobs:
   core-regression:
     name: Core and model regression
-    runs-on: macos-latest
+    runs-on: xcode-27
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -63,7 +59,7 @@ jobs:
 
   simulator-compile:
     name: Simulator build of app and test bundles
-    runs-on: macos-latest
+    runs-on: xcode-27
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -118,7 +114,7 @@ jobs:
   critical-ui:
     name: Critical UI regression
     needs: simulator-compile
-    runs-on: macos-latest
+    runs-on: xcode-27
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4

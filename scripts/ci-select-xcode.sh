@@ -54,8 +54,21 @@ for dev in ${candidates[@]+"${candidates[@]}"}; do
         rejected+=("$dev: not an Xcode developer directory")
         continue
     fi
-    xcode_version="$(DEVELOPER_DIR="$dev" "$dev/usr/bin/xcodebuild" -version 2>/dev/null | awk '/^Xcode /{print $2; exit}')"
-    sdk_version="$(DEVELOPER_DIR="$dev" xcrun --sdk iphonesimulator --show-sdk-version 2>/dev/null || true)"
+    xcode_status=0
+    xcode_output="$(DEVELOPER_DIR="$dev" "$dev/usr/bin/xcodebuild" -version 2>&1)" || xcode_status=$?
+    if (( xcode_status != 0 )); then
+        printf '%s: xcodebuild -version failed (exit %s)\n%s\n' "$dev" "$xcode_status" "$xcode_output" >&2
+        rejected+=("$dev: xcodebuild -version failed (exit $xcode_status)")
+        continue
+    fi
+    xcode_version="$(awk '/^Xcode /{print $2; exit}' <<< "$xcode_output")"
+    sdk_status=0
+    sdk_version="$(DEVELOPER_DIR="$dev" xcrun --sdk iphonesimulator --show-sdk-version 2>&1)" || sdk_status=$?
+    if (( sdk_status != 0 )); then
+        printf '%s: iPhoneSimulator SDK probe failed (exit %s)\n%s\n' "$dev" "$sdk_status" "$sdk_version" >&2
+        rejected+=("$dev: iPhoneSimulator SDK probe failed (exit $sdk_status)")
+        continue
+    fi
     if [[ -z "$xcode_version" || -z "$sdk_version" ]]; then
         rejected+=("$dev: no Xcode version or no iPhoneSimulator SDK installed")
         continue
@@ -76,7 +89,7 @@ if [[ -z "$best" ]]; then
         echo "ci-select-xcode: no installed Xcode provides an iPhoneSimulator SDK >= $minimum, which this project requires to build."
         echo "  App/Features/Reader/ReaderSupport.swift uses iOS 27.1 SDK symbols (UIView.ReservedRegion, window.reservedRegions, orientationUpdates.hinge) unconditionally, so runtime @available checks do not let an older SDK compile it."
         echo "  Install Xcode 27.2 (iOS 27.2 simulator SDK) or newer; if a 27.1+ Xcode is present without its platform, add it with: xcodebuild -downloadPlatform iOS"
-        echo "  GitHub-hosted macos-latest images may not ship such an Xcode yet; the workflow needs an image or self-hosted runner that does."
+        echo "  On GitHub Actions, use the xcode-27 hosted runner image."
         if [[ ${#rejected[@]} -gt 0 ]]; then
             echo "  Inspected candidates:"
             for reason in "${rejected[@]}"; do
