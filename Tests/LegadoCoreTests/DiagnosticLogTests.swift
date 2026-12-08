@@ -62,7 +62,8 @@ struct DiagnosticLogTests {
         #expect(log.snapshot().map(\.message) == ["keep on failure"])
 
         try FileManager.default.removeItem(at: directory)
-        try await expectPersisted(log.snapshot(), in: directory)
+        try await log.flush()
+        #expect(DiagnosticLog(directory: directory).snapshot().map(\.message) == ["keep on failure"])
     }
 
     @Test func disabledLoggingAndSensitiveRequestFields() async throws {
