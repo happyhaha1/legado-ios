@@ -676,7 +676,8 @@ final class ReaderScrollGestureTests: XCTestCase {
         let match = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "林深推开阁楼的窗")).firstMatch
         XCTAssertTrue(match.waitForExistence(timeout: 5))
         match.tap()
-        XCTAssertFalse(app.navigationBars["正文搜索"].exists)
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: app.navigationBars["正文搜索"])
+        waitForExpectations(timeout: 5)
 
         showMenu()
         app.buttons["书签"].tap()

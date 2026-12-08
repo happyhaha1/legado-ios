@@ -37,24 +37,37 @@ failed=()
 run_suite() {
     name="$1"
     shift
-    result="$results/$name.xcresult"
-    rm -rf "$result"
-    echo "::group::$name" >&2
-    set +e
-    xcodebuild test "$@" \
-        -destination "platform=iOS Simulator,id=$udid" \
-        -derivedDataPath "$root/DerivedData" \
-        -clonedSourcePackagesDirPath "$root/DerivedData/SourcePackages" \
-        -disableAutomaticPackageResolution \
-        -resultBundlePath "$result" \
-        CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$logs/$name.log"
-    code=${PIPESTATUS[0]}
-    set -e
-    echo "::endgroup::" >&2
-    if [[ "$code" -ne 0 ]]; then
+    attempt=1
+    while :; do
+        result="$results/$name.xcresult"
+        rm -rf "$result"
+        echo "::group::$name (attempt $attempt)" >&2
+        set +e
+        xcodebuild test "$@" \
+            -destination "platform=iOS Simulator,id=$udid" \
+            -derivedDataPath "$root/DerivedData" \
+            -clonedSourcePackagesDirPath "$root/DerivedData/SourcePackages" \
+            -disableAutomaticPackageResolution \
+            -resultBundlePath "$result" \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$logs/$name.log"
+        code=${PIPESTATUS[0]}
+        set -e
+        echo "::endgroup::" >&2
+        if [[ "$code" -eq 0 ]]; then
+            return
+        fi
+        # The runner sometimes never learns the launched app's PID: every query
+        # fails with "does not have a process ID" even though the app is running.
+        # That is an automation handshake loss, so the suite gets one clean run.
+        if [[ "$attempt" -eq 1 ]] && grep -q 'does not have a process ID' "$logs/$name.log"; then
+            echo "ci-ui-tests: $name lost the automation handshake; retrying once" >&2
+            attempt=2
+            continue
+        fi
         failed+=("$name")
         echo "ci-ui-tests: $name failed with exit code $code (log: .ci/logs/$name.log)" >&2
-    fi
+        return
+    done
 }
 
 # Search, source login, reader body and chapter comments over the search fixture.

@@ -174,12 +174,14 @@ final class ReaderProductFeaturesUITests: XCTestCase {
         scrollTo(shareButton, in: app)
         shareButton.tap()
 
-        // The system activity is titled 存储到“文件” on some iOS versions and
-        // 保存到“文件” on others.
+        // The system activity is 存储到/保存到“文件” on a Chinese system and
+        // "Save to Files" on an English one; the CI simulator runs English.
         let exportActivity = app.descendants(matching: .any)
-            .matching(NSPredicate(format: "label BEGINSWITH '存储到' OR label BEGINSWITH '保存到'"))
+            .matching(NSPredicate(
+                format: "label BEGINSWITH '存储到' OR label BEGINSWITH '保存到' OR label == 'Save to Files'"
+            ))
             .firstMatch
-        XCTAssertTrue(exportActivity.waitForExistence(timeout: 30), "native share sheet never offered 存储到“文件” for \(fileName)")
+        XCTAssertTrue(exportActivity.waitForExistence(timeout: 30), "native share sheet never offered a save-to-files activity for \(fileName)")
         // The share sheet captions the archive by its base name and keeps the
         // format and size in a second caption line.
         let archiveBase = fileName.replacingOccurrences(of: ".zip", with: "")
@@ -187,16 +189,12 @@ final class ReaderProductFeaturesUITests: XCTestCase {
         XCTAssertTrue(sheetCaption.waitForExistence(timeout: 10), "native share sheet does not name the exported archive \(fileName)")
         attachScreenshot(app, name: "Backup export")
 
-        let cancel = app.buttons["取消"].firstMatch
+        // System chrome follows the simulator language.
+        let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "取消", "Close", "关闭"])).firstMatch
         if cancel.waitForExistence(timeout: 10) {
             cancel.tap()
         } else {
-            let close = app.buttons["关闭"].firstMatch
-            if close.waitForExistence(timeout: 3) {
-                close.tap()
-            } else {
-                app.swipeDown(velocity: .fast)
-            }
+            app.swipeDown(velocity: .fast)
         }
         XCTAssertTrue(waitForNonexistence(exportActivity, timeout: 15), "share sheet stayed open after cancelling")
         XCTAssertTrue(app.navigationBars["备份与恢复"].waitForExistence(timeout: 5), "did not return to 备份与恢复 after cancelling the export")
