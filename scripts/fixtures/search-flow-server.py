@@ -44,6 +44,27 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             }
             slow = dict(source, bookSourceUrl=BASE_URL + "/search-flow/slow", bookSourceName="搜索延迟回归源", searchUrl=BASE_URL + "/slow")
             payload = [source, slow]
+        elif parsed.path == "/login-source.json":
+            scope = query.get("scope", ["local"])[0]
+            payload = [{
+                "bookSourceUrl": BASE_URL + "/login-flow/" + urllib.parse.quote(scope, safe=""),
+                "bookSourceName": "登录表单回归 " + scope,
+                "enabled": True,
+                "loginUrl": "@js:function login() {\n"
+                            "if (source.getLoginInfoMap().get('密码') !== 'fixture-password') "
+                            "throw new Error('测试密码错误');\n"
+                            "source.putLoginHeader(JSON.stringify({'X-Fixture-Account': "
+                            "source.getLoginInfoMap().get('账号')}));\n}",
+                "loginUi": json.dumps([{"name": "账号", "type": "text"}, {"name": "密码", "type": "password"}],
+                                      ensure_ascii=False),
+                "searchUrl": BASE_URL + "/login-search?key={{key}}",
+                "ruleSearch": {"bookList": "$.books", "name": "$.name", "author": "$.author", "bookUrl": "$.url"},
+            }]
+        elif parsed.path == "/login-search":
+            books = []
+            if self.headers.get("X-Fixture-Account") == "fixture-account":
+                books.append({"name": "已登录书目", "author": "测试作者", "url": BASE_URL + "/book/login/1"})
+            payload = {"books": books}
         elif parsed.path == "/slow":
             time.sleep(3)
             payload = {"books": []}

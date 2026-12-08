@@ -11,6 +11,68 @@ final class RuleEditorUITests: XCTestCase {
         checkChapterComments(in: app, reader: reader)
     }
 
+    func testSourceLoginFormAuthenticatesSearchRequests() throws {
+        guard let fixture = ProcessInfo.processInfo.environment["LEGADO_SEARCH_FLOW_FIXTURE_URL"],
+              let fixtureURL = URL(string: fixture),
+              let loginURL = URL(string: "login-source.json", relativeTo: fixtureURL)?.absoluteURL else {
+            throw XCTSkip("Use LegadoSearchFlowUITests with scripts/fixtures/search-flow-server.py")
+        }
+        continueAfterFailure = false
+        let scope = String(UUID().uuidString.prefix(8))
+        let name = "登录表单回归 \(scope)"
+        var sourceURL = URLComponents(url: loginURL, resolvingAgainstBaseURL: true)!
+        sourceURL.queryItems = [.init(name: "scope", value: scope)]
+        var deepLink = URLComponents(string: "legado://import/importonline")!
+        deepLink.queryItems = [.init(name: "src", value: sourceURL.string)]
+
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemoTab", "sources", "-defaultHomePage", "bookshelf", "-uiLegacyCompatibility",
+                               "-precisionSearch", "0", "-uiAutomationImportURL", deepLink.string!]
+        app.launch()
+        let review = app.navigationBars["书源导入预检"]
+        XCTAssertTrue(review.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts[name].exists)
+        review.buttons["导入"].tap()
+        let imported = expectation(for: NSPredicate { _, _ in !review.exists }, evaluatedWith: nil)
+        wait(for: [imported], timeout: 10)
+        if app.alerts.firstMatch.waitForExistence(timeout: 4) { app.alerts.buttons.firstMatch.tap() }
+
+        let filter = app.textFields["名称、地址或分组"]
+        XCTAssertTrue(filter.waitForExistence(timeout: 10))
+        filter.tap()
+        filter.typeText(scope)
+        let source = app.staticTexts[name].firstMatch
+        XCTAssertTrue(source.waitForExistence(timeout: 10))
+        source.tap()
+        let detail = app.navigationBars[name]
+        XCTAssertTrue(detail.waitForExistence(timeout: 10))
+        let loginLink = app.buttons["登录此书源"]
+        for _ in 0..<5 where !loginLink.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(loginLink.isHittable)
+        loginLink.tap()
+
+        let account = app.textFields["账号"]
+        XCTAssertTrue(account.waitForExistence(timeout: 10))
+        account.tap()
+        account.typeText("fixture-account")
+        let password = app.secureTextFields["密码"]
+        password.tap()
+        password.typeText("fixture-password")
+        attach(app, name: "Book source credentials form")
+        app.navigationBars["登录 · \(name)"].buttons["登录"].tap()
+        XCTAssertTrue(detail.waitForExistence(timeout: 10))
+
+        let searchLink = app.buttons["搜索此书源"]
+        for _ in 0..<5 where !searchLink.isHittable { app.swipeDown(velocity: .slow) }
+        XCTAssertTrue(searchLink.isHittable)
+        searchLink.tap()
+        let query = app.textFields["书名或作者"]
+        XCTAssertTrue(query.waitForExistence(timeout: 10))
+        query.tap()
+        query.typeText("\(scope)\n")
+        XCTAssertTrue(app.staticTexts["已登录书目"].waitForExistence(timeout: 10))
+    }
+
     func testContinuousReaderOpensCommentsForTappedChapter() throws {
         let app = try openSearchFixtureBook(pageAnimation: "3")
         XCTAssertTrue(app.collectionViews["reader.continuous"].waitForExistence(timeout: 15))
@@ -614,6 +676,37 @@ final class RuleEditorUITests: XCTestCase {
         XCTAssertTrue(appeared)
         attach(app, name: "Legacy rule menu export")
     }
+    func testLegacySearchOptionsMenuOpensSourceManagement() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemoTab", "search", "-uiLegacyCompatibility",
+                               "-uiAutomationSearch", "书源菜单回归"]
+        app.launch()
+        let options = app.buttons["search.options"]
+        XCTAssertTrue(options.waitForExistence(timeout: 20))
+        options.tap()
+        let entry = app.buttons["书源管理"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 10))
+        entry.tap()
+        XCTAssertTrue(app.navigationBars["书源"].waitForExistence(timeout: 10))
+        attach(app, name: "Legacy search options menu opens source management")
+    }
+
+    func testLegacyBookshelfMenuOpensFileManagement() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiDemo", "-uiDemoTab", "shelf", "-uiLegacyCompatibility"]
+        app.launch()
+        let more = app.buttons["更多"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 20))
+        more.tap()
+        let entry = app.buttons["文件管理"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 10))
+        entry.tap()
+        XCTAssertTrue(app.navigationBars["文件管理"].waitForExistence(timeout: 10))
+        attach(app, name: "Legacy bookshelf menu opens file management")
+    }
+
 
     private func attach(_ app: XCUIApplication, name: String) {
         let attachment = XCTAttachment(screenshot: app.screenshot())

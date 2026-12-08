@@ -7,6 +7,7 @@ public struct RuleExecutionContext: Sendable {
     var nestedRuleDepth = 0
     var replacesEachListItem = false
     var cancellation: RuleExecutionCancellation?
+    var requestTimeout: TimeInterval?
 
     func checkCancellation() throws {
         try cancellation?.check()
@@ -265,14 +266,26 @@ private final class JavaScriptRedirectBlocker: NSObject, URLSessionTaskDelegate,
     }
 }
 
+public protocol SourceScriptInteraction: Sendable {
+    func browse(_ address: String, title: String, waitsForDismissal: Bool) -> [String: String]
+    func showMessage(_ message: String)
+    func refreshDiscovery()
+}
+
 public struct JavaScriptRuleEvaluator: Sendable {
     private static let maximumLibraryLength = 2 * 1_024 * 1_024
+    nonisolated(unsafe) private static let scriptMemory: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.totalCostLimit = 4 * 1_024 * 1_024
+        return cache
+    }()
 
     public var maximumScriptLength: Int
     public var maximumResultLength: Int
     private let networkLoader: any JavaScriptNetworkLoading
     private let urlBuilder: LegadoURLBuilder
     private let rssVariableStore: RSSVariableStore
+    public var interaction: (any SourceScriptInteraction)?
 
     public func evaluateAsync(script: String, result: JSONValue, executionContext: RuleExecutionContext) async throws -> JavaScriptRuleResult {
         try await RuleExecutionWorker.run {
@@ -285,13 +298,15 @@ public struct JavaScriptRuleEvaluator: Sendable {
         maximumResultLength: Int = 2 * 1_024 * 1_024,
         networkLoader: any JavaScriptNetworkLoading = SynchronousJavaScriptNetworkLoader(),
         urlBuilder: LegadoURLBuilder = .init(),
-        rssVariableStore: RSSVariableStore = .shared
+        rssVariableStore: RSSVariableStore = .shared,
+        interaction: (any SourceScriptInteraction)? = nil
     ) {
         self.maximumScriptLength = maximumScriptLength
         self.maximumResultLength = maximumResultLength
         self.networkLoader = networkLoader
         self.urlBuilder = urlBuilder
         self.rssVariableStore = rssVariableStore
+        self.interaction = interaction
     }
 
     public func evaluate(
@@ -462,6 +477,8 @@ public struct JavaScriptRuleEvaluator: Sendable {
         context.setObject(executionContext.key ?? "", forKeyedSubscript: "key" as NSString)
         context.setObject(executionContext.page ?? 0, forKeyedSubscript: "page" as NSString)
         installJava(in: context, variables: box, result: result, executionContext: executionContext)
+        installCache(in: context, source: executionContext.source)
+        installInteraction(in: context, interaction: interaction)
         installCookie(in: context)
         JavaRuntimeCompatibility.install(in: context, maximumBytes: maximumResultLength) { method, url, bytes, headers, timeout in
             try self.loadDirectJavaScriptRequest(
@@ -604,7 +621,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
             LegadoCookieStore.shared.cookie(for: $0, key: $1)
         }
         let setCookie: @convention(block) (String, String?) -> Void = { url, value in
-            LegadoCookieStore.shared.setCookie(value ?? "", for: url)
+            LegadoCookieStore.shared.setScriptCookies(value ?? "", for: url)
         }
         let removeCookie: @convention(block) (String) -> Void = {
             LegadoCookieStore.shared.removeCookies(for: $0)
@@ -639,6 +656,70 @@ public struct JavaScriptRuleEvaluator: Sendable {
                 }
                 return values.length ? values.join('; ') : null;
               };
+            })();
+            """)
+    }
+
+    private func installCache(in context: JSContext, source: BookSource?) {
+        let sourceID = source?.bookSourceUrl ?? ""
+        let prefix = "jsCache_\(sourceID.utf8.count)_\(sourceID)_"
+        let object = JSValue(newObjectIn: context)
+        let get: @convention(block) (String) -> String = { key in
+            BookSourceRuntimeStore.shared.get(sourceID: sourceID, key: prefix + key)
+        }
+        let put: @convention(block) (String, Any?) -> Void = { key, value in
+            BookSourceRuntimeStore.shared.put(sourceID: sourceID, key: prefix + key, value: Self.stringify(value))
+        }
+        let delete: @convention(block) (String) -> Void = { key in
+            BookSourceRuntimeStore.shared.remove(sourceID: sourceID, key: prefix + key)
+        }
+        let memoryKey = { (key: String) in "\(prefix)\(key)" as NSString }
+        let getMemory: @convention(block) (String) -> String = { key in
+            Self.scriptMemory.object(forKey: memoryKey(key)) as String? ?? ""
+        }
+        let putMemory: @convention(block) (String, Any?) -> Void = { key, value in
+            Self.scriptMemory.setObject(Self.stringify(value) as NSString, forKey: memoryKey(key))
+        }
+        let deleteMemory: @convention(block) (String) -> Void = { key in
+            Self.scriptMemory.removeObject(forKey: memoryKey(key))
+        }
+        object?.setObject(get, forKeyedSubscript: "get" as NSString)
+        object?.setObject(put, forKeyedSubscript: "put" as NSString)
+        object?.setObject(delete, forKeyedSubscript: "delete" as NSString)
+        object?.setObject(getMemory, forKeyedSubscript: "getFromMemory" as NSString)
+        object?.setObject(putMemory, forKeyedSubscript: "putMemory" as NSString)
+        object?.setObject(deleteMemory, forKeyedSubscript: "deleteMemory" as NSString)
+        context.setObject(object, forKeyedSubscript: "cache" as NSString)
+        context.evaluateScript("""
+            (function () {
+              cache.getInt = cache.getLong = function (key) { return parseInt(cache.get(key), 10) || 0; };
+            })();
+            """)
+    }
+
+    private func installInteraction(in context: JSContext, interaction: (any SourceScriptInteraction)?) {
+        guard let interaction else { return }
+        let java = context.objectForKeyedSubscript("java")
+        let browse: @convention(block) (String, String, Bool) -> [String: String] = { address, title, waits in
+            interaction.browse(address, title: title, waitsForDismissal: waits)
+        }
+        let message: @convention(block) (String) -> Void = { interaction.showMessage($0) }
+        let refresh: @convention(block) () -> Void = { interaction.refreshDiscovery() }
+        java?.setObject(browse, forKeyedSubscript: "__browse" as NSString)
+        java?.setObject(message, forKeyedSubscript: "toast" as NSString)
+        java?.setObject(message, forKeyedSubscript: "longToast" as NSString)
+        java?.setObject(refresh, forKeyedSubscript: "refreshExplore" as NSString)
+        context.evaluateScript("""
+            (function () {
+              if (java.__browse) {
+                java.startBrowser = function (url, title) { java.__browse(String(url), String(title || ''), false); };
+                java.startBrowserAwait = function (url, title) {
+                  var page = java.__browse(String(url), String(title || ''), true);
+                  return responseOf({code: Number(page.status || 0), bodyText: page.body || '',
+                                     urlText: page.url || '', headers: JSON.parse(page.headers || '{}')});
+                };
+              }
+              java.deviceID = java.androidId;
             })();
             """)
     }
@@ -750,7 +831,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
             LegadoCookieStore.shared.cookie(for: $0, key: $1)
         }
         let setCookie: @convention(block) (String, String) -> Void = {
-            LegadoCookieStore.shared.setCookie($1, for: $0)
+            LegadoCookieStore.shared.setScriptCookies($1, for: $0)
         }
         let ajax: @convention(block) (Any?, Any?) -> String = { value, timeoutValue in
             let rawURL = Self.firstURL(value)
@@ -996,10 +1077,16 @@ public struct JavaScriptRuleEvaluator: Sendable {
             throw RuleEngineError.invalidInput(rule: rawURL, expected: "java.get/head/post URL")
         }
         let milliseconds = Self.number(timeoutValue) ?? 30_000
-        var request = URLRequest(url: url, timeoutInterval: min(max(milliseconds / 1_000, 1), 180))
+        let baseTimeout = min(max(milliseconds / 1_000, 1), 180)
+        let timeout = executionContext.requestTimeout.map { min(baseTimeout, max($0, 1)) } ?? baseTimeout
+        var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = method.uppercased()
         request.httpShouldHandleCookies = executionContext.source?.enabledCookieJar == true
-        var requestHeaders = try executionContext.source.map { try BookSourceHeaderResolver().resolve($0) } ?? [:]
+        var requestHeaders = try executionContext.source.map {
+            try BookSourceHeaderResolver().resolve(
+                $0, cancellation: executionContext.cancellation, requestTimeout: executionContext.requestTimeout
+            )
+        } ?? [:]
         requestHeaders.merge(headers) { _, explicit in explicit }
         if !requestHeaders.keys.contains(where: { $0.caseInsensitiveCompare("User-Agent") == .orderedSame }) {
             requestHeaders["User-Agent"] = ApplicationSettingsStore.shared.settings.effectiveUserAgent
@@ -1020,7 +1107,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
         }
         try executionContext.checkCancellation()
         if let cookie = response.headers.first(where: { $0.key.caseInsensitiveCompare("Set-Cookie") == .orderedSame })?.value {
-            LegadoCookieStore.shared.setCookie(cookie, for: response.finalURL.absoluteString)
+            LegadoCookieStore.shared.setScriptCookies(cookie, for: response.finalURL.absoluteString)
         }
         return response
     }
@@ -1047,13 +1134,15 @@ public struct JavaScriptRuleEvaluator: Sendable {
         )
         requestContext.cancellation = executionContext.cancellation
         requestContext.nestedRuleDepth = executionContext.nestedRuleDepth
+        requestContext.requestTimeout = executionContext.requestTimeout
         let prepared = try requestBuilder.prepare(rawURL, context: requestContext, baseURL: base, defaultHeaders: headers)
         if prepared.useWebView {
             throw RuleEngineError.unsupportedRule(rule: rawURL, feature: "JS 内 WKWebView 请求")
         }
         let milliseconds = Self.number(timeoutValue)
-        let timeout = milliseconds.map { min(max($0 / 1_000, 1), 180) }
+        let baseTimeout = milliseconds.map { min(max($0 / 1_000, 1), 180) }
             ?? min(max(Double(source?.respondTime ?? 30_000) / 1_000, 5), 180)
+        let timeout = executionContext.requestTimeout.map { min(baseTimeout, max($0, 1)) } ?? baseTimeout
         var request = prepared.urlRequest(timeout: timeout, handleCookies: source?.enabledCookieJar == true)
         if source?.enabledCookieJar == true {
             let stored = LegadoCookieStore.shared.cookieHeader(for: prepared.url.absoluteString)
@@ -1073,7 +1162,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
                 response.requestVariables = prepared.variables
                 response.rssArticle = prepared.rssArticle
                 if let cookie = response.headers.first(where: { $0.key.caseInsensitiveCompare("Set-Cookie") == .orderedSame })?.value {
-                    LegadoCookieStore.shared.setCookie(cookie, for: response.finalURL.absoluteString)
+                    LegadoCookieStore.shared.setScriptCookies(cookie, for: response.finalURL.absoluteString)
                 }
                 guard (200 ... 299).contains(response.statusCode) else {
                     throw HTTPClientError.statusResponse(response)
@@ -1175,6 +1264,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
         object?.setObject(source?.enabledExplore ?? false, forKeyedSubscript: "enabledExplore" as NSString)
         object?.setObject(source?.header ?? "", forKeyedSubscript: "header" as NSString)
         object?.setObject(source?.loginUrl ?? "", forKeyedSubscript: "loginUrl" as NSString)
+        object?.setObject(source?.loginUi ?? "", forKeyedSubscript: "loginUi" as NSString)
         object?.setObject(source?.searchUrl ?? "", forKeyedSubscript: "searchUrl" as NSString)
         object?.setObject(source?.exploreUrl ?? "", forKeyedSubscript: "exploreUrl" as NSString)
         object?.setObject(source?.respondTime ?? 0, forKeyedSubscript: "respondTime" as NSString)
@@ -1184,6 +1274,8 @@ public struct JavaScriptRuleEvaluator: Sendable {
             (function () {
               source.getKey = function () { return source.bookSourceUrl; };
               source.getTag = function () { return source.bookSourceName; };
+              source.getVariable = function (key) { return source.get(String(key)); };
+              source.setVariable = function (key, value) { return source.put(String(key), value); };
               source.getLoginInfoMap = function () {
                 var map = source.__getLoginInfoMap() || {};
                 map.get = function (key) { return map[String(key)]; };
@@ -1656,6 +1748,7 @@ public final class BookSourceRuntimeStore: @unchecked Sendable {
 
     private let lock = NSLock()
     private var values: [String: [String: String]] = [:]
+    private var loginRevisions: [String: UInt64] = [:]
     private let persistent = PersistentRuntimeCache.shared
 
     public func get(sourceID: String, key: String) -> String {
@@ -1674,6 +1767,12 @@ public final class BookSourceRuntimeStore: @unchecked Sendable {
         lock.unlock()
         persistent.put(persistentKey(sourceID: sourceID, key: key), value: value)
     }
+    public func remove(sourceID: String, key: String) {
+        lock.lock()
+        values[sourceID]?.removeValue(forKey: key)
+        lock.unlock()
+        persistent.remove(persistentKey(sourceID: sourceID, key: key))
+    }
 
     public func loginHeaders(sourceID: String) -> [String: String] {
         let value = get(sourceID: sourceID, key: "loginHeader")
@@ -1685,4 +1784,30 @@ public final class BookSourceRuntimeStore: @unchecked Sendable {
     private func persistentKey(sourceID: String, key: String) -> String {
         key == "loginHeader" ? "loginHeader_\(sourceID)" : "v_\(sourceID)_\(key)"
     }
+    public func loginRevision(for sourceID: String) -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return loginRevisions[sourceID] ?? 0
+    }
+
+    /// Invalidates prepared reader content and chapter-cache stamps after a
+    /// successful interactive login. The generation also participates in the
+    /// persisted chapter configuration digest.
+    public func bumpLoginRevision(for sourceID: String) {
+        lock.lock()
+        let next = (loginRevisions[sourceID] ?? 0) &+ 1
+        loginRevisions[sourceID] = next
+        let generation = UUID().uuidString
+        values[sourceID, default: [:]][Self.webLoginGenerationKey] = generation
+        lock.unlock()
+        persistent.put(persistentKey(sourceID: sourceID, key: Self.webLoginGenerationKey), value: generation)
+    }
+
+    public func webLoginGeneration(for sourceID: String) -> String? {
+        let value = get(sourceID: sourceID, key: Self.webLoginGenerationKey)
+        return value.isEmpty ? nil : value
+    }
+
+    private static let webLoginGenerationKey = "webLoginGeneration"
+
 }

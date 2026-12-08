@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 #if SWIFT_PACKAGE
@@ -58,6 +59,7 @@ enum BookshelfSort: Int, CaseIterable, Identifiable {
 
 @MainActor
 final class BookLibraryModel: ObservableObject {
+    let bookURLChanges = PassthroughSubject<(from: String, to: String), Never>()
     @Published private(set) var books: [Book] = []
     @Published private(set) var groups: [BookGroup] = []
     @Published private(set) var errorMessage: String?
@@ -236,6 +238,20 @@ final class BookLibraryModel: ObservableObject {
         books.contains { $0.bookUrl == book.bookUrl }
     }
 
+    func pendingReadingProgress(for book: Book) -> BookProgress? {
+        pendingProgress[book.bookUrl]
+    }
+
+    func toggleCanUpdate(for book: Book) async {
+        let restoreGeneration = BackupRuntimeState.generation
+        await waitForSourceSwitch()
+        guard restoreGeneration == BackupRuntimeState.generation,
+              let index = books.firstIndex(where: { $0.bookUrl == book.bookUrl && $0.origin == book.origin }) else { return }
+        var updated = books
+        updated[index].canUpdate.toggle()
+        await persist(updated)
+    }
+
     /// A reader holds a snapshot. Save only the setting it changed, retaining
     /// current shelf metadata/progress and leaving unshelved previews unshelved.
     @discardableResult
@@ -247,6 +263,18 @@ final class BookLibraryModel: ObservableObject {
         change(&config)
         updated[index].readConfig = config
         return await persist(updated)
+    }
+
+    @discardableResult
+    func setCustomCover(_ dataURL: String?, for book: Book) async -> Bool {
+        await waitForSourceSwitch()
+        _ = await bookSaveTask?.value
+        await waitForSourceSwitch()
+        guard !Task.isCancelled else { return false }
+        guard let index = books.firstIndex(where: { $0.bookUrl == book.bookUrl && $0.origin == book.origin }) else { return false }
+        var updated = books
+        updated[index].customCoverUrl = dataURL
+        return await persist(updated, progressBook: updated[index])
     }
 
     @discardableResult
@@ -309,6 +337,7 @@ final class BookLibraryModel: ObservableObject {
         updated[index] = book
         let succeeded = await persist(updated)
         if succeeded, oldBookURL != book.bookUrl {
+            bookURLChanges.send((oldBookURL, book.bookUrl))
             await cleanupRemovedBooks([oldBookURL])
         }
         return succeeded
@@ -325,13 +354,18 @@ final class BookLibraryModel: ObservableObject {
             guard books.contains(where: { $0.bookUrl == oldBookURL }), !report.chapters.isEmpty else { return false }
             var updated = books.filter { $0.bookUrl == oldBookURL || $0.bookUrl != report.book.bookUrl }
             guard let index = updated.firstIndex(where: { $0.bookUrl == oldBookURL }) else { return false }
+            let customCover = updated[index].customCoverUrl
             updated[index] = report.book
+            updated[index].customCoverUrl = customCover
             let snapshot = updated
             let succeeded = await persist(snapshot) {
                 try await Self.writeBooksAndChapters(snapshot, chapters: report.chapters, bookURL: report.book.bookUrl,
                                                      repository: repository, chapterRepository: chapterRepository)
             }
-            if succeeded, oldBookURL != report.book.bookUrl { await cleanupRemovedBooks([oldBookURL]) }
+            if succeeded, oldBookURL != report.book.bookUrl {
+                bookURLChanges.send((oldBookURL, report.book.bookUrl))
+                await cleanupRemovedBooks([oldBookURL])
+            }
             return succeeded
         }
         sourceSwitchSaveTask = save
@@ -369,8 +403,10 @@ final class BookLibraryModel: ObservableObject {
 
     func updateProgress(for book: Book, chapter: BookChapter, position: Int = 0, epubLocation: String? = nil,
                         completedChapterIndex: Int? = nil) async {
+        let restoreGeneration = BackupRuntimeState.generation
         guard !BackupRuntimeState.isRestoring else { return }
         await waitForSourceSwitch()
+        guard !BackupRuntimeState.isRestoring, restoreGeneration == BackupRuntimeState.generation else { return }
         guard let index = books.firstIndex(where: { $0.bookUrl == book.bookUrl }) else {
             var reading = book
             if let completedChapterIndex {
@@ -391,6 +427,7 @@ final class BookLibraryModel: ObservableObject {
             persistPendingProgress()
             return
         }
+        guard books[index].origin == book.origin else { return }
         var updated = books
         if let completedChapterIndex {
             if updated[index].readConfig == nil { updated[index].readConfig = BookReadConfig() }
@@ -437,8 +474,10 @@ final class BookLibraryModel: ObservableObject {
     }
 
     func checkForUpdates(sources: [BookSource], onlyRead: Bool = false, group: BookGroup? = nil) async {
+        let restoreGeneration = BackupRuntimeState.generation
         await waitForSourceSwitch()
-        guard !isCheckingUpdates else { return }
+        guard !isCheckingUpdates, !BackupRuntimeState.isRestoring,
+              restoreGeneration == BackupRuntimeState.generation else { return }
         isCheckingUpdates = true
         updateMessage = nil
         defer { isCheckingUpdates = false }
@@ -461,6 +500,7 @@ final class BookLibraryModel: ObservableObject {
             }
             let report = await updateCoordinator.refresh(book: requestedBook, source: source, persistDirectory: false)
             await waitForSourceSwitch()
+            guard restoreGeneration == BackupRuntimeState.generation else { return }
             guard !Task.isCancelled else { break }
             checked += 1
             if report.refreshed {
@@ -490,8 +530,10 @@ final class BookLibraryModel: ObservableObject {
     }
 
     func commitPreparedUpdate(requestedBook: Book, report: BookUpdateReport) async -> Bool {
+        let restoreGeneration = BackupRuntimeState.generation
         await waitForSourceSwitch()
-        guard !Task.isCancelled else { return false }
+        guard !Task.isCancelled, !BackupRuntimeState.isRestoring,
+              restoreGeneration == BackupRuntimeState.generation else { return false }
         let save = Task { @MainActor [self, repository, chapterRepository, chapterCache] in
             defer { sourceSwitchSaveTask = nil }
             _ = await bookSaveTask?.value
@@ -508,21 +550,23 @@ final class BookLibraryModel: ObservableObject {
             let oldChapters: [BookChapter]
             do { oldChapters = try await chapterRepository.load(bookURL: requestedBook.bookUrl) }
             catch { errorMessage = error.localizedDescription; return false }
-            guard !Task.isCancelled else { return false }
+            guard !Task.isCancelled, restoreGeneration == BackupRuntimeState.generation else { return false }
+            let merged = merger.merge(book: prepared, oldChapters: oldChapters, newChapters: report.chapters,
+                                      now: report.book.lastCheckTime)
             var updated = books
-            updated[index] = merger.merge(book: prepared, oldChapters: [], newChapters: report.chapters,
-                                           now: report.book.lastCheckTime).book
+            updated[index] = merged.book
             let replacement = updated[index]
             let snapshot = updated
             let succeeded = await persist(snapshot) {
                 if requestedBook.bookUrl != replacement.bookUrl {
                     try await chapterCache.copyContents(from: requestedBook, chapters: oldChapters,
-                                                        to: replacement, chapters: report.chapters)
+                                                        to: replacement, chapters: merged.chapters)
                 }
-                try await Self.writeBooksAndChapters(snapshot, chapters: report.chapters, bookURL: replacement.bookUrl,
+                try await Self.writeBooksAndChapters(snapshot, chapters: merged.chapters, bookURL: replacement.bookUrl,
                                                      repository: repository, chapterRepository: chapterRepository)
             }
             if succeeded, requestedBook.bookUrl != replacement.bookUrl {
+                bookURLChanges.send((requestedBook.bookUrl, replacement.bookUrl))
                 await cleanupRemovedBooks([requestedBook.bookUrl])
             }
             return succeeded

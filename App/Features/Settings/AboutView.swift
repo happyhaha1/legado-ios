@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 enum AppIdentity {
-    static let name = "小浣熊阅读"
+    static let name = "折页"
     static let authorURL = URL(string: "https://github.com/Aminark")!
     static let projectURL = URL(string: "https://github.com/Aminark/legado-ios")!
 }
@@ -53,7 +53,7 @@ struct AboutView: View {
                 NavigationLink("开源许可") { OpenSourceLicensesView() }
             }
             Section("免责协议") {
-                Text("小浣熊阅读不提供、内置或分发网络书源，也不提供在线书库。书源由用户自行从网络公开分享获取，或自行编写后导入；在线书籍及订阅内容由对应的第三方网站提供。")
+                Text("折页不提供、内置或分发网络书源，也不提供在线书库。书源由用户自行从网络公开分享获取，或自行编写后导入；在线书籍及订阅内容由对应的第三方网站提供。")
                 Text("书籍正文、封面、简介等内容的版权归原作者或合法权利人所有。书源可被导入、内容可被访问，不代表已获得版权授权；请仅在获得授权或法律允许的范围内使用，并支持正版阅读。")
                 Text("第三方书源及其内容不受本应用控制，可能因网站调整、网络环境等原因失效。本应用不保证第三方内容的准确性、完整性、安全性或书源的持续可用性，请自行核实来源。")
                 Text("用户应对自行导入的书源及使用行为负责，遵守适用法律法规和来源网站的使用规则，不得利用本应用侵犯他人权益、传播违法内容或未经授权复制、分发作品。")
@@ -76,7 +76,7 @@ struct AboutView: View {
 private struct OpenSourceLicensesView: View {
     var body: some View {
         List {
-            license("小浣熊阅读 / Legado", resource: "Legado-LICENSE", detail: "GNU GPL v3")
+            license("折页 / Legado", resource: "Legado-LICENSE", detail: "GNU GPL v3")
             license("SwiftSoup", resource: "SwiftSoup-LICENSE", detail: "MIT License")
             license("Kanna", resource: "Kanna-LICENSE", detail: "MIT License")
             license("Readium 及其依赖", resource: "Readium-LICENSE", detail: "组件、依赖与字体许可证")

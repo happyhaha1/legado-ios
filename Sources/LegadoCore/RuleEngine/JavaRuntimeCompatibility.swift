@@ -67,9 +67,10 @@ private final class JavaRuntimeBridge {
             [self] operationValue, keyValue, ivValue, dataValue, paddingValue in
             guard let operation = self.integer(operationValue),
                   let key = self.byteArray(keyValue),
-                  let iv = self.byteArray(ivValue),
                   let data = self.byteArray(dataValue),
                   let padding = self.integer(paddingValue) else { return nil }
+            let iv = self.byteArray(ivValue)
+            guard iv == nil || iv?.count == Int(kCCBlockSizeAES128) else { return nil }
             guard let output = self.aesCBC(
                 operation: operation,
                 key: key,
@@ -145,6 +146,7 @@ private final class JavaRuntimeBridge {
             ("__legadoStringFromUTF8", stringFromUTF8),
             ("__legadoStringFromLatin1", stringFromLatin1),
             ("__legadoAESCBC", aesCBC),
+            ("__legadoAES", aesCBC),
             ("__legadoBase64Encode", base64Encode),
             ("__legadoBase64Decode", base64Decode),
             ("__legadoHexEncode", hexEncode),
@@ -250,26 +252,28 @@ private final class JavaRuntimeBridge {
 
     // MARK: - Crypto
 
-    private func aesCBC(operation: Int, key: [UInt8], iv: [UInt8], input: [UInt8], padding: Bool) -> [UInt8]? {
+    private func aesCBC(operation: Int, key: [UInt8], iv: [UInt8]?, input: [UInt8], padding: Bool) -> [UInt8]? {
         guard operation == 1 || operation == 2,
               [16, 24, 32].contains(key.count),
-              iv.count == Int(kCCBlockSizeAES128),
+              iv == nil || iv?.count == Int(kCCBlockSizeAES128),
               input.count <= maximumBytes else { return nil }
         if !padding, input.count % Int(kCCBlockSizeAES128) != 0 { return nil }
         let capacity = input.count + Int(kCCBlockSizeAES128)
         guard capacity <= maximumBytes + Int(kCCBlockSizeAES128) else { return nil }
         var output = [UInt8](repeating: 0, count: capacity)
         var moved = 0
+        var options = padding ? CCOptions(kCCOptionPKCS7Padding) : CCOptions(0)
+        if iv == nil { options |= CCOptions(kCCOptionECBMode) }
         let status: CCCryptorStatus = key.withUnsafeBytes { (keyPointer: UnsafeRawBufferPointer) -> CCCryptorStatus in
-            iv.withUnsafeBytes { (ivPointer: UnsafeRawBufferPointer) -> CCCryptorStatus in
+            let perform: (UnsafeRawPointer?) -> CCCryptorStatus = { ivPointer in
                 input.withUnsafeBytes { (inputPointer: UnsafeRawBufferPointer) -> CCCryptorStatus in
                     output.withUnsafeMutableBytes { (outputPointer: UnsafeMutableRawBufferPointer) -> CCCryptorStatus in
                         CCCrypt(
                             CCOperation(operation == 1 ? kCCEncrypt : kCCDecrypt),
                             CCAlgorithm(kCCAlgorithmAES128),
-                            padding ? CCOptions(kCCOptionPKCS7Padding) : CCOptions(0),
+                            options,
                             keyPointer.baseAddress, key.count,
-                            ivPointer.baseAddress,
+                            ivPointer,
                             inputPointer.baseAddress, input.count,
                             outputPointer.baseAddress, capacity,
                             &moved
@@ -277,6 +281,8 @@ private final class JavaRuntimeBridge {
                     }
                 }
             }
+            guard let iv else { return perform(nil) }
+            return iv.withUnsafeBytes { perform($0.baseAddress) }
         }
         guard status == kCCSuccess else { return nil }
         return Array(output.prefix(moved))
@@ -1073,11 +1079,17 @@ private extension JavaRuntimeBridge {
 
       function normalizeTransformation(transformation) {
         var text = NativeString(transformation).toUpperCase();
-        if (text === 'AES/CBC/PKCS5PADDING') {
-          return { name: text, padding: 1 };
+        if (text === 'AES/CBC/PKCS5PADDING' || text === 'AES/CBC/PKCS7PADDING') {
+          return { name: text, padding: 1, cbc: true };
         }
         if (text === 'AES/CBC/NOPADDING') {
-          return { name: text, padding: 0 };
+          return { name: text, padding: 0, cbc: true };
+        }
+        if (text === 'AES' || text === 'AES/ECB/PKCS5PADDING' || text === 'AES/ECB/PKCS7PADDING') {
+          return { name: text, padding: 1, cbc: false };
+        }
+        if (text === 'AES/ECB/NOPADDING') {
+          return { name: text, padding: 0, cbc: false };
         }
         fail('NoSuchAlgorithmException', transformation);
       }
@@ -1100,16 +1112,19 @@ private extension JavaRuntimeBridge {
         if (!(key instanceof SecretKeySpec)) {
           fail('InvalidKeyException', 'SecretKeySpec required');
         }
-        if (!(iv instanceof IvParameterSpec)) {
+        if (this._specification.cbc && !(iv instanceof IvParameterSpec)) {
           fail('InvalidAlgorithmParameterException', 'IvParameterSpec required for CBC');
         }
         var keyBytes = key.getEncoded();
         if (keyBytes.length !== 16 && keyBytes.length !== 24 && keyBytes.length !== 32) {
           fail('InvalidKeyException', 'unsupported AES key length');
         }
-        var ivBytes = iv.getIV();
-        if (ivBytes.length !== 16) {
-          fail('InvalidAlgorithmParameterException', 'AES CBC requires a 16 byte IV');
+        var ivBytes = null;
+        if (this._specification.cbc) {
+          ivBytes = iv.getIV();
+          if (ivBytes.length !== 16) {
+            fail('InvalidAlgorithmParameterException', 'AES CBC requires a 16 byte IV');
+          }
         }
         this._operation = Number(operation);
         this._key = keyBytes;
@@ -1126,6 +1141,37 @@ private extension JavaRuntimeBridge {
         }
         return signedBytes(output, 'bytes');
       };
+
+      function createSymmetricCrypto(name, key, iv) {
+        var method = NativeString(name).toUpperCase();
+        var cbc = method === 'AES/CBC/PKCS5PADDING' || method === 'AES/CBC/PKCS7PADDING';
+        if (!cbc && !['AES', 'AES/ECB/PKCS5PADDING', 'AES/ECB/PKCS7PADDING'].includes(method)) {
+          fail('NoSuchAlgorithmException', name);
+        }
+        function bytes(value) {
+          return typeof value === 'string' ? __legadoUTF8Bytes(value) : unsignedBytes(value, 'input');
+        }
+        var secret = bytes(key), vector = cbc ? bytes(iv) : null;
+        function transform(mode, input) {
+          var result = __legadoAES(mode, secret, vector, input, 1);
+          if (!Array.isArray(result)) {
+            fail('InvalidKeyException', 'invalid AES key, IV or input');
+          }
+          return result;
+        }
+        function encrypt(value) { return transform(1, bytes(value)); }
+        function decrypt(value) {
+          var input = typeof value === 'string' ? __legadoBase64Decode(value) : bytes(value);
+          return transform(2, input);
+        }
+        var crypto = {
+          encrypt: encrypt,
+          decrypt: decrypt,
+          encryptBase64: function (value) { return __legadoBase64Encode(encrypt(value)); },
+          decryptStr: function (value) { return __legadoStringFromUTF8(decrypt(value)); }
+        };
+        return crypto;
+      }
 
       function Mac(algorithm) {
         this._algorithm = algorithm;
@@ -1608,6 +1654,7 @@ private extension JavaRuntimeBridge {
       java.io = javaIo;
       java.security = javaSecurity;
       java.nio = javaNio;
+      java.createSymmetricCrypto = createSymmetricCrypto;
 
       NativeObject.freeze(javaLang);
       NativeObject.freeze(javaMath);

@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct LegadoApp: App {
     @UIApplicationDelegateAdaptor(LegadoAppDelegate.self) private var appDelegate
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var sourceLibrary: SourceLibraryModel
     @StateObject private var bookLibrary: BookLibraryModel
     @StateObject private var replaceRuleLibrary: ReplaceRuleLibraryModel
@@ -73,6 +74,9 @@ struct LegadoApp: App {
                     Task { await handleImport(url) }
                     return .handled
                 })
+                .onChange(of: scenePhase) { phase in
+                    if phase == .background { AppDiagnostics.shared.flushBeforeSuspension() }
+                }
                 .task {
                     await sourceLibrary.load()
                     await bookNotes.loadAll()

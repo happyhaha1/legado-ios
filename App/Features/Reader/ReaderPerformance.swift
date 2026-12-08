@@ -118,6 +118,11 @@ enum ReaderPageImageRenderer {
 
         return UIGraphicsImageRenderer(size: size, format: format).image { renderer in
             let context = renderer.cgContext
+            // Glyphs painted into an opaque bitmap get CoreGraphics stem darkening, the live
+            // UITextView draws its own and does not. A page that goes on to replace that view in
+            // place would show the text snapping heavier the moment the bitmap takes over.
+            context.setAllowsFontSmoothing(false)
+            context.setShouldSmoothFonts(false)
             paper.setFill()
             context.fill(CGRect(origin: .zero, size: size))
             if let backgroundImage {
@@ -172,6 +177,7 @@ enum ReaderPageImageRenderer {
         image.draw(in: CGRect(origin: origin, size: drawn))
         context.restoreGState()
     }
+
 }
 
 // MARK: - Chrome

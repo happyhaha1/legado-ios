@@ -57,11 +57,12 @@ run_suite() {
     fi
 }
 
-# Search, detail page, reader body and chapter comments over the search fixture.
+# Search, source login, reader body and chapter comments over the search fixture.
 run_suite search-flow \
     -project Legado.xcodeproj -scheme LegadoSearchFlowUITests \
     -only-testing:LegadoReaderUITests/RuleEditorUITests/testOnlineSourceImportAndSearchPaginationReachReader \
-    -only-testing:LegadoReaderUITests/RuleEditorUITests/testContinuousReaderOpensCommentsForTappedChapter
+    -only-testing:LegadoReaderUITests/RuleEditorUITests/testContinuousReaderOpensCommentsForTappedChapter \
+    -only-testing:LegadoReaderUITests/RuleEditorUITests/testSourceLoginFormAuthenticatesSearchRequests
 
 # Subscription confirmation, web import routes and cancellation.
 run_suite rss-flow \

@@ -183,6 +183,45 @@ struct ChapterContentCacheTests {
         #expect(await loader.calls() == 1)
     }
 
+    @Test func webLoginReplacesCachedContentAndSendsCookiesOnlyToMatchingRequests() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = ChapterContentCache(directory: directory)
+        let loader = StubChapterLoader(content: "网络正文")
+        let coordinator = ChapterContentCoordinator(loader: loader, cache: cache)
+        let policy = SourceNetworkPolicy()
+        let host = "\(UUID().uuidString.lowercased()).example.test"
+        let loginURL = try #require(URL(string: "https://\(host)/login"))
+        let chapterURL = try #require(URL(string: "https://\(host)/chapters/1"))
+        let insecureURL = try #require(URL(string: "http://\(host)/chapters/1"))
+        let source = BookSource(bookSourceUrl: loginURL.absoluteString, bookSourceName: "源")
+        let book = Book(bookUrl: "book", name: "书", origin: source.id)
+        let chapter = BookChapter(url: chapterURL.absoluteString, title: "章", bookUrl: book.bookUrl, index: 0)
+        let cookie = try #require(HTTPCookie(properties: [
+            .name: "session", .value: "new", .domain: host, .path: "/chapters", .secure: "TRUE"
+        ]))
+        defer { HTTPCookieStorage.shared.deleteCookie(cookie) }
+
+        let beforeLogin = await coordinator.load(book: book, chapter: chapter, source: source)
+        let oldStamp = try #require(beforeLogin.stamp)
+        #expect(cache.isCurrent(oldStamp))
+
+        await policy.syncWebLoginCookies(.init([cookie], for: [loginURL]), sourceID: source.id)
+        #expect(await policy.cookieHeader(sourceID: source.id, url: chapterURL) == "session=new")
+        #expect(await policy.cookieHeader(sourceID: source.id, url: loginURL).isEmpty)
+        #expect(await policy.cookieHeader(sourceID: source.id, url: insecureURL).isEmpty)
+        #expect(!cache.isCurrent(oldStamp))
+
+        let refreshed = await coordinator.load(book: book, chapter: chapter, source: source)
+        #expect(!refreshed.loadedFromCache)
+        #expect(await loader.calls() == 2)
+
+        await policy.syncWebLoginCookies(.init([], for: [loginURL], replacing: [cookie]), sourceID: source.id)
+        #expect(await policy.cookieHeader(sourceID: source.id, url: chapterURL).isEmpty)
+        let refreshedStamp = try #require(refreshed.stamp)
+        #expect(!cache.isCurrent(refreshedStamp))
+    }
+
     @Test func removesOneChapterAndForceRefreshesIt() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }

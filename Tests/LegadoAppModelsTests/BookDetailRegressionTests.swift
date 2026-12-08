@@ -202,21 +202,57 @@ struct BookDetailRegressionTests {
         #expect(model.chapters.allSatisfy { $0.bookUrl == replacement.bookUrl })
     }
 
-    @Test func returningFromReaderAdoptsSwitchedShelfSourceBeforeSavingDetail() {
+    @Test func returningFromReaderAdoptsSwitchedShelfSourceBeforeSavingDetail() async {
         let old = Book(bookUrl: "old-book", name: "书", author: "作者", origin: "old-source")
-        let oldSource = BookSource(bookSourceUrl: "old-source", bookSourceName: "旧源")
+        let oldSource = BookSource(bookSourceUrl: old.origin, bookSourceName: "旧源")
         let newSource = BookSource(bookSourceUrl: "new-source", bookSourceName: "新源")
         let chapters = [BookChapter(url: "old-chapter", title: "旧章节", bookUrl: old.bookUrl, index: 0)]
-        let model = BookDetailViewModel(demoBook: old, source: oldSource, chapters: chapters)
-        var replacement = old
+        let directory = InMemoryBookChapterRepository(values: [old.bookUrl: chapters])
+        let shelf = BookLibraryModel(repository: InMemoryBookRepository(books: [old]), chapterRepository: directory)
+        let search = SearchBook(bookURL: old.bookUrl, origin: old.origin, originName: "旧源", type: 0, name: old.name)
+        let model = BookDetailViewModel(searchBook: search, source: oldSource, chapterRepository: directory)
+        await shelf.load()
+        await model.load(in: shelf, sources: [oldSource, newSource])
+        await shelf.updateProgress(for: old, chapter: chapters[0], position: 27)
+        await shelf.toggleCanUpdate(for: old)
+        await model.load(in: shelf, sources: [oldSource, newSource])
+        #expect(model.book.durChapterPos == 27 && !model.book.canUpdate)
+
+        var replacement = model.book
         replacement.bookUrl = "new-book"
+        replacement.name = "换源后的名称"
         replacement.origin = newSource.id
+        replacement.originName = newSource.bookSourceName
+        replacement.durChapterTitle = "新章节"
         replacement.durChapterPos = 42
-        model.restoreSourceAfterReading(from: [replacement], sources: [oldSource, newSource])
+        let newChapters = [BookChapter(url: "new-chapter", title: "新章节", bookUrl: replacement.bookUrl, index: 0)]
+        #expect(await shelf.commitSourceSwitch(oldBookURL: old.bookUrl,
+            report: .init(book: replacement, chapters: newChapters, exactChapterMatch: true)))
+        await model.load(in: shelf, sources: [oldSource, newSource])
         #expect(model.book == replacement)
         #expect(model.source == newSource)
-        #expect(model.state == .idle)
-        #expect(model.chapters.isEmpty)
+        #expect(model.state == .ready)
+        #expect(model.chapters == newChapters)
+    }
+
+    @Test func unshelvedReaderReturnRestoresFinalSourceAndPosition() async throws {
+        let domain = "DetailPreview.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let old = Book(bookUrl: "preview", name: "旧版", origin: "old-preview-source")
+        let new = Book(bookUrl: "other-preview", name: "新版", origin: "new-preview-source")
+        let oldSource = BookSource(bookSourceUrl: old.origin, bookSourceName: "旧源")
+        let newSource = BookSource(bookSourceUrl: new.origin, bookSourceName: "新源")
+        let oldChapters = [BookChapter(url: "old", title: "旧章节", bookUrl: old.bookUrl, index: 0)]
+        let chapters = [BookChapter(url: "new", title: "新章节", bookUrl: new.bookUrl, index: 0)]
+        let model = BookDetailViewModel(demoBook: old, source: oldSource, chapters: oldChapters)
+        let reader = ReaderViewModel(book: new, chapters: chapters, initialIndex: 0, source: newSource)
+        let shelf = BookLibraryModel(repository: InMemoryBookRepository(), progressDefaults: defaults)
+        await shelf.updateProgress(for: new, chapter: chapters[0], position: 42)
+        model.readerDidFinish(reader, openedFrom: old, in: shelf)
+        #expect(model.book.bookUrl == new.bookUrl && model.book.durChapterPos == 42)
+        #expect(model.source == newSource && model.chapters == chapters)
+        #expect(shelf.books.isEmpty)
     }
 
     @Test func refreshingSearchDetailPreservesShelfSettingsAndProgress() async {

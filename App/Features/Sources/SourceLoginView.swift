@@ -7,8 +7,19 @@ struct SourceLoginView: View {
     @State private var reloadID = UUID()
     @State private var status = "打开登录页后，Cookie 会自动同步给搜索与阅读请求。"
     @State private var isChecking = false
+    @State private var invalidLoginURL = false
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if source.loginUi?.isEmpty == false || source.loginScript != nil {
+            SourceCredentialsForm(source: source) { _ in
+                SourceLoginCompletion.post(source.id)
+            }
+        } else {
+            webLogin
+        }
+    }
+
+    private var webLogin: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "lock.shield.fill").foregroundStyle(ReadingTheme.accent)
@@ -19,15 +30,13 @@ struct SourceLoginView: View {
             .padding(.horizontal, 14).padding(.vertical, 10)
             .background(Color(uiColor: .secondarySystemBackground))
 
-            if let request = loginRequest {
+            if source.loginUrl != nil, !invalidLoginURL {
                 SourceLoginWebView(
-                    request: request,
-                    sourceURL: source.bookSourceUrl,
-                    sourceID: source.id,
-                    loginCheckJavaScript: source.loginCheckJs,
+                    source: source,
                     reloadID: reloadID,
                     status: $status,
-                    isChecking: $isChecking
+                    isChecking: $isChecking,
+                    invalidLoginURL: $invalidLoginURL
                 )
             } else {
                 ReadingUnavailableView("登录地址无效", systemImage: "link.badge.plus", description: Text(source.loginUrl ?? "书源没有配置登录地址"))
@@ -41,45 +50,35 @@ struct SourceLoginView: View {
             }
         }
     }
+}
 
-    private var loginRequest: URLRequest? {
-        guard let value = source.loginUrl,
-              let prepared = try? LegadoURLBuilder().prepare(
-                value,
-                baseURL: URL(string: source.bookSourceUrl),
-                defaultHeaders: sourceHeaders
-              ) else { return nil }
-        return prepared.urlRequest(handleCookies: source.enabledCookieJar ?? true)
-    }
-
-    private var sourceHeaders: [String: String] {
-        guard let value = source.header,
-              let data = value.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
-        return object.mapValues { String(describing: $0) }
+@MainActor
+enum SourceLoginCompletion {
+    /// Posts the login refresh only when no backup restore is swapping runtime state.
+    static func post(_ sourceID: String) {
+        guard !BackupRuntimeState.isRestoring else { return }
+        NotificationCenter.default.post(name: .sourceLoginUpdated, object: sourceID)
     }
 }
 
 private struct SourceLoginWebView: UIViewRepresentable {
-    let request: URLRequest
-    let sourceURL: String
-    let sourceID: String
-    let loginCheckJavaScript: String?
+    let source: BookSource
     let reloadID: UUID
     @Binding var status: String
     @Binding var isChecking: Bool
+    @Binding var invalidLoginURL: Bool
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
+        configuration.websiteDataStore = .nonPersistent()
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.isOpaque = false
         webView.backgroundColor = UIColor(ReadingTheme.canvas)
         webView.scrollView.backgroundColor = UIColor(ReadingTheme.canvas)
         webView.navigationDelegate = context.coordinator
-        context.coordinator.installExistingCookies(in: webView) { webView.load(request) }
+        context.coordinator.openLoginPage(in: webView)
         return webView
     }
 
@@ -90,9 +89,19 @@ private struct SourceLoginWebView: UIViewRepresentable {
         webView.reload()
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.finishLogin()
+    }
+
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKHTTPCookieStoreObserver {
         var parent: SourceLoginWebView
+        private let restoreGeneration = BackupRuntimeState.generation
+        private var activeGeneration: String?
         var lastReloadID: UUID
+        private var loadingTask: Task<Void, Never>?
+        private var cookieSyncTask: Task<Void, Never>?
+        private weak var webView: WKWebView?
+        private var previousCookies: [HTTPCookie] = []
 
         init(parent: SourceLoginWebView) {
             self.parent = parent
@@ -105,7 +114,7 @@ private struct SourceLoginWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation?) {
             syncCookies(from: webView)
-            guard let script = parent.loginCheckJavaScript?.trimmingCharacters(in: .whitespacesAndNewlines),
+            guard let script = parent.source.loginCheckJs?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !script.isEmpty else {
                 parent.status = "页面已载入；登录后 Cookie 会自动同步。"
                 return
@@ -132,37 +141,63 @@ private struct SourceLoginWebView: UIViewRepresentable {
             parent.status = "登录页加载失败：\(error.localizedDescription)"
         }
 
-        func installExistingCookies(in webView: WKWebView, completion: @escaping () -> Void) {
-            guard let url = URL(string: parent.sourceURL) else {
-                completion()
-                return
+        func openLoginPage(in webView: WKWebView) {
+            loadingTask = Task {
+                let request = try? await LegadoURLBuilder().loginRequest(for: parent.source)
+                guard !Task.isCancelled, restoreGeneration == BackupRuntimeState.generation else { return }
+                guard let request else { parent.invalidLoginURL = true; return }
+                if let userAgent = request.value(forHTTPHeaderField: "User-Agent"), !userAgent.isEmpty {
+                    webView.customUserAgent = userAgent
+                }
+                let urls = [URL(string: parent.source.bookSourceUrl), request.url].compactMap { $0 }
+                activeGeneration = BookSourceRuntimeStore.shared.webLoginGeneration(for: parent.source.id)
+                let store = webView.configuration.websiteDataStore.httpCookieStore
+                if parent.source.enabledCookieJar != false {
+                    previousCookies = SourceBrowserCookies(HTTPCookieStorage.shared.cookies ?? [], for: urls).current
+                    for cookie in previousCookies { await store.setCookie(cookie) }
+                }
+                guard !Task.isCancelled, restoreGeneration == BackupRuntimeState.generation else { return }
+                self.webView = webView
+                store.add(self)
+                webView.load(request)
             }
-            let cookies = HTTPCookieStorage.shared.cookies(for: url) ?? []
-            guard !cookies.isEmpty else {
-                completion()
-                return
+        }
+
+        func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
+            if let webView { syncCookies(from: webView) }
+        }
+
+        func finishLogin() {
+            loadingTask?.cancel()
+            guard let webView else { return }
+            self.webView = nil
+            webView.configuration.websiteDataStore.httpCookieStore.remove(self)
+            syncCookies(from: webView)
+            let finalSync = cookieSyncTask
+            let sourceID = parent.source.id
+            Task { @MainActor in
+                await finalSync?.value
+                guard restoreGeneration == BackupRuntimeState.generation else { return }
+                SourceLoginCompletion.post(sourceID)
             }
-            let group = DispatchGroup()
-            for cookie in cookies {
-                group.enter()
-                webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookie) { group.leave() }
-            }
-            group.notify(queue: .main, execute: completion)
         }
 
         private func syncCookies(from webView: WKWebView) {
-            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
-                cookies.forEach(HTTPCookieStorage.shared.setCookie)
-                guard let url = URL(string: self.parent.sourceURL) else { return }
-                let matching = HTTPCookieStorage.shared.cookies(for: url) ?? []
-                let header = HTTPCookie.requestHeaderFields(with: matching)["Cookie"] ?? ""
-                Task {
-                    await SourceNetworkPolicy.shared.setCookieHeader(
-                        header,
-                        sourceID: self.parent.sourceID,
-                        url: url
-                    )
-                }
+            guard parent.source.enabledCookieJar != false, !BackupRuntimeState.isRestoring else { return }
+            let urls = [URL(string: parent.source.bookSourceUrl), webView.url].compactMap { $0 }
+            let sourceID = parent.source.id
+            let previousSync = cookieSyncTask
+            cookieSyncTask = Task {
+                await previousSync?.value
+                guard !Task.isCancelled else { return }
+                let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+                guard !BackupRuntimeState.isRestoring, !Task.isCancelled,
+                      restoreGeneration == BackupRuntimeState.generation,
+                      activeGeneration == BookSourceRuntimeStore.shared.webLoginGeneration(for: sourceID) else { return }
+                let snapshot = SourceBrowserCookies(cookies, for: urls, replacing: previousCookies)
+                previousCookies = cookies
+                await SourceNetworkPolicy.shared.syncWebLoginCookies(snapshot, sourceID: sourceID)
+                activeGeneration = BookSourceRuntimeStore.shared.webLoginGeneration(for: sourceID)
             }
         }
 
@@ -179,14 +214,13 @@ final class WKSourceWebViewExecutor: NSObject, SourceWebViewRequestExecuting, @u
     @MainActor
     func execute(_ prepared: PreparedRequest, source: BookSource, timeout: TimeInterval) async throws -> HTTPResponse {
         let override = ApplicationSettingsStore.shared.settings.timeoutSeconds
-        return try await BackgroundWebViewRequest(prepared: prepared, source: source, timeout: override > 0 ? Double(override) : timeout).run()
+        return try await BackgroundWebViewRequest(prepared: prepared, timeout: override > 0 ? Double(override) : timeout).run()
     }
 }
 
 @MainActor
 private final class BackgroundWebViewRequest: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     private let prepared: PreparedRequest
-    private let source: BookSource
     private let timeout: TimeInterval
     private let webView: WKWebView
     private var continuation: CheckedContinuation<HTTPResponse, Error>?
@@ -197,10 +231,11 @@ private final class BackgroundWebViewRequest: NSObject, WKNavigationDelegate, WK
     private var evaluationTask: Task<Void, Never>?
     private var sourcePattern: NSRegularExpression?
     private var collectingResponse = false
+    private var installedCookies: [HTTPCookie] = []
+    private var visitedURLs: [URL] = []
 
-    init(prepared: PreparedRequest, source: BookSource, timeout: TimeInterval) {
+    init(prepared: PreparedRequest, timeout: TimeInterval) {
         self.prepared = prepared
-        self.source = source
         self.timeout = timeout
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
@@ -249,23 +284,26 @@ private final class BackgroundWebViewRequest: NSObject, WKNavigationDelegate, WK
     }
 
     private func installRequestCookies(completion: @escaping () -> Void) {
-        guard let header = prepared.headers.first(where: { $0.key.caseInsensitiveCompare("Cookie") == .orderedSame })?.value,
-              let host = prepared.url.host, !header.isEmpty else {
-            completion()
-            return
-        }
-        let cookies = header.split(separator: ";").compactMap { part -> HTTPCookie? in
-            let pair = part.split(separator: "=", maxSplits: 1).map(String.init)
-            guard pair.count == 2 else { return nil }
-            return HTTPCookie(properties: [
-                .name: pair[0].trimmingCharacters(in: .whitespaces),
-                .value: pair[1],
-                .domain: host,
-                .path: "/",
-                .secure: prepared.url.scheme == "https" ? "TRUE" : "FALSE"
-            ])
+        var cookies = prepared.webViewCookies
+        if let header = prepared.headers.first(where: { $0.key.caseInsensitiveCompare("Cookie") == .orderedSame })?.value,
+           let host = prepared.url.host {
+            let scopedNames = Set(cookies.map(\.name))
+            for part in header.split(separator: ";") {
+                let pair = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                guard pair.count == 2 else { continue }
+                let name = pair[0].trimmingCharacters(in: .whitespaces)
+                guard !scopedNames.contains(name), let cookie = HTTPCookie(properties: [
+                    .name: name,
+                    .value: pair[1],
+                    .domain: host,
+                    .path: "/",
+                    .secure: prepared.url.scheme == "https" ? "TRUE" : "FALSE"
+                ]) else { continue }
+                cookies.append(cookie)
+            }
         }
         guard !cookies.isEmpty else { completion(); return }
+        installedCookies = cookies
         let group = DispatchGroup()
         for cookie in cookies {
             group.enter()
@@ -336,6 +374,7 @@ private final class BackgroundWebViewRequest: NSObject, WKNavigationDelegate, WK
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation?) {
+        if let url = webView.url, !visitedURLs.contains(url) { visitedURLs.append(url) }
         if prepared.webViewHTML == nil, let address = webView.url?.absoluteString { observeResource(address) }
     }
 
@@ -351,14 +390,11 @@ private final class BackgroundWebViewRequest: NSObject, WKNavigationDelegate, WK
         guard !completed else { return }
         let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
         guard !completed else { return }
-        let cookieHeader = HTTPCookie.requestHeaderFields(with: cookies)["Cookie"] ?? ""
-        var headers = responseHeaders
-        if source.enabledCookieJar == true, !cookieHeader.isEmpty {
-            await SourceNetworkPolicy.shared.setCookieHeader(cookieHeader, sourceID: source.id, url: prepared.url)
-            headers["Set-Cookie"] = cookieHeader
-        }
-        finish(.success(.init(data: Data(body.utf8), statusCode: responseStatus, headers: headers,
-                              finalURL: webView.url ?? prepared.url, requestedCharset: "utf-8")))
+        let webViewCookies = SourceBrowserCookies(cookies, for: [prepared.url] + visitedURLs,
+                                                  replacing: installedCookies)
+        finish(.success(.init(data: Data(body.utf8), statusCode: responseStatus, headers: responseHeaders,
+                              finalURL: webView.url ?? prepared.url, requestedCharset: "utf-8",
+                              webViewCookies: webViewCookies)))
     }
 
     // Public WK APIs do not expose every network request. Observe browser

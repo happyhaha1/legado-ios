@@ -363,7 +363,10 @@ private final class ReaderCurlMetalView: MTKView {
         // page the caller covered with stays visible, so no frame can flash the clear colour.
         backgroundColor = .clear
         layer.isOpaque = false
-        contentScaleFactor = traitCollection.displayScale
+        // Present through the standard CATransaction rather than on the GPU's own clock: the
+        // leaf's last frame and the page it uncovers have to reach the screen in one commit, or
+        // the leaf lifts over a page TextKit has not painted yet.
+        (layer as? CAMetalLayer)?.presentsWithTransaction = true
     }
 
     required init(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -430,7 +433,6 @@ private final class ReaderCurlMetalView: MTKView {
             }
         }
         #endif
-        buffer.present(drawable)
         if ReaderCurlDiagnostics.shared.enabled {
             buffer.addCompletedHandler { completed in
                 guard completed.status == .error else { return }
@@ -439,7 +441,17 @@ private final class ReaderCurlMetalView: MTKView {
                 )
             }
         }
-        buffer.commit()
+        if (layer as? CAMetalLayer)?.presentsWithTransaction == true {
+            // A layer presenting with the transaction owns presentation: handing the drawable to
+            // the command buffer as well would present it twice. The wait returns as soon as the
+            // buffer is enqueued, so the frame still joins the next commit.
+            buffer.commit()
+            buffer.waitUntilScheduled()
+            drawable.present()
+        } else {
+            buffer.present(drawable)
+            buffer.commit()
+        }
     }
 }
 
@@ -729,6 +741,12 @@ final class ReaderCurlTurn {
     private let inputUptime: CFTimeInterval?
     private var frames = 0
     private var lateFrames = 0
+    /// Frames the settled page stays on the surface after `finish` drew it. The frame the pager
+    /// jumps on is painted by TextKit's tiled backing store over the next commits; lifting the
+    /// leaf in the same commit would show the band it just uncovered before its glyphs land.
+    private static let settledHoldFrames = 2
+    private var holdLink: CADisplayLink?
+    private var heldFrames = 0
 
     private init(surface: UIView, renderer: ReaderCurlRenderer, scene: ReaderCurlScene,
                  from: UIImage, paper: UIColor, metricsToken: Int, frameTargetFPS: Int,
@@ -851,20 +869,19 @@ final class ReaderCurlTurn {
 
     /// Takes the turn off the surface at once, on whatever page the caller has put there.
     func cancelImmediately() {
-        guard !finished else { return }
-        finished = true
-        ReaderCurlMetrics.shared.end(token: metricsToken, schedulerFrames: frames,
-                                     schedulerLateFrames: lateFrames,
-                                     frameTargetFPS: frameTargetFPS, landed: false)
         let completion = pendingCompletion
         pendingCompletion = nil
-        link?.invalidate()
-        link = nil
-        overlay?.onStop = nil
-        cover?.removeFromSuperview()
-        cover = nil
-        overlay?.removeFromSuperview()
-        overlay = nil
+        if !finished {
+            finished = true
+            ReaderCurlMetrics.shared.end(token: metricsToken, schedulerFrames: frames,
+                                         schedulerLateFrames: lateFrames,
+                                         frameTargetFPS: frameTargetFPS, landed: false)
+            link?.invalidate()
+            link = nil
+        }
+        // A settled turn may still be holding its last frame: the caller is about to put another
+        // page in place, so the leaf goes now instead of when the hold runs out.
+        dismiss()
         completion?()
     }
 
@@ -929,8 +946,9 @@ final class ReaderCurlTurn {
     }
 
     /// Ends the turn on the page it settled on. The overlay's last frame is that page outright, so
-    /// it can never be lifted on a half-bent leaf, and the callback runs first, so the caller can
-    /// put the destination in place while the overlay still covers the surface.
+    /// it can never be lifted on a half-bent leaf. The caller runs with the leaf still covering the
+    /// surface, and the leaf stays up for a couple of display frames after it, so the page it hands
+    /// over has its glyphs painted before anything is uncovered.
     private func finish(landed: Bool) {
         guard !finished else { return }
         finished = true
@@ -945,6 +963,33 @@ final class ReaderCurlTurn {
         pendingCompletion = nil
         overlay?.onStop = nil
         completion?()
+        holdSettledFrame()
+    }
+
+    /// Keeps the frame `finish` just drew on screen for a couple of display frames. The caller has
+    /// already put the destination page in the pager by now, so the leaf is only covering the
+    /// paint that follows it.
+    private func holdSettledFrame() {
+        guard overlay != nil, holdLink == nil else { return }
+        heldFrames = Self.settledHoldFrames
+        let link = CADisplayLink(target: self, selector: #selector(holdTick(_:)))
+        link.add(to: .main, forMode: .common)
+        holdLink = link
+    }
+
+    @objc private func holdTick(_ link: CADisplayLink) {
+        heldFrames -= 1
+        guard heldFrames <= 0 else { return }
+        dismiss()
+    }
+
+    /// Takes the leaf and its cover off the surface. Whatever the surface has repainted with in
+    /// the meantime is what the reader sees from here on.
+    private func dismiss() {
+        holdLink?.invalidate()
+        holdLink = nil
+        heldFrames = 0
+        overlay?.onStop = nil
         cover?.removeFromSuperview()
         cover = nil
         overlay?.removeFromSuperview()

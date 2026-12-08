@@ -166,6 +166,40 @@ final class BackupRestoreLifecycleTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(fetches, 1)
     }
 
+    func testPausedShelfRefreshCannotOverwriteRestoredDirectoryForSameBook() async throws {
+        var source = BookSource(bookSourceUrl: "https://shelf-lifecycle.test", bookSourceName: "书源")
+        var toc = TocRule()
+        toc.chapterList = "@CSS:li"
+        toc.chapterName = "@CSS:a@text"
+        toc.chapterUrl = "@CSS:a@href"
+        source.ruleToc = toc
+        var book = Book(bookUrl: source.id + "/book", name: "测试书", origin: source.id)
+        book.tocUrl = source.id + "/toc"
+        let transport = PausedImportTransport(body: #"<ul><li><a href="/old">旧目录</a></li></ul>"#)
+        defer { Task { await transport.resume() } }
+        let repository = InMemoryBookRepository(books: [book])
+        let chapters = InMemoryBookChapterRepository()
+        let updates = BookUpdateCoordinator(repository: chapters, loader: NetworkBookService(transport: transport))
+        let model = BookLibraryModel(repository: repository, updateCoordinator: updates, chapterRepository: chapters)
+        await model.load()
+
+        let refresh = Task { await model.checkForUpdates(sources: [source]) }
+        try await transport.waitUntilPaused()
+        let restored = [BookChapter(url: source.id + "/restored", title: "恢复后的目录", bookUrl: book.bookUrl, index: 0)]
+        await chapters.save(restored, bookURL: book.bookUrl)
+        BackupRuntimeState.beginRestore()
+        defer { BackupRuntimeState.finishRestore() }
+        await model.prepareForRestore()
+        BackupRuntimeState.finishRestore()
+        await model.reloadAfterRestore()
+
+        await transport.resume()
+        await refresh.value
+        let stored = await chapters.load(bookURL: book.bookUrl)
+        XCTAssertEqual(stored, restored)
+        XCTAssertEqual(model.books, [book])
+    }
+
     // MARK: - 3. Serialized saves settle before prepare; stale timers cannot rewrite
 
     func testPendingReadRecordSaveIsAwaitedBeforePrepareReturns() async throws {

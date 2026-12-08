@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 #if SWIFT_PACKAGE
 import LegadoCore
@@ -21,7 +22,9 @@ final class BookDetailViewModel: ObservableObject {
     private let sourceSwitchService: BookSourceSwitchService
     private var loadGeneration = 0
     private var restoredShelfBook = false
-    private(set) var usedStoredDirectory = false
+    private weak var observedLibrary: BookLibraryModel?
+    private var shelfURLSubscription: AnyCancellable?
+    private var switchedShelfURL: String?
 
     init(
         searchBook: SearchBook,
@@ -78,21 +81,81 @@ final class BookDetailViewModel: ObservableObject {
         state = .ready
     }
 
+    func load(in library: BookLibraryModel, sources: [BookSource], forceRefresh: Bool = false) async {
+        guard !BackupRuntimeState.isRestoring else { return }
+        let restoreGeneration = BackupRuntimeState.generation
+        observeShelf(library)
+        restoreSourceAfterReading(from: library.books, sources: sources)
+        if state == .idle, let stored = library.books.first(where: { $0.bookUrl == book.bookUrl }) {
+            restoreLibraryBook(from: stored, sources: sources)
+        }
+
+        let requestedBook = book
+        let wasShelved = library.contains(requestedBook)
+        let commitSwitch: SourceSwitchCommit = { report in
+            guard restoreGeneration == BackupRuntimeState.generation else { return false }
+            let isShelved = library.books.contains { $0.bookUrl == requestedBook.bookUrl && $0.origin == requestedBook.origin }
+            guard isShelved else { return !wasShelved }
+            return await library.commitSourceSwitch(oldBookURL: requestedBook.bookUrl, report: report)
+        }
+        let commitUpdate: PreparedUpdateCommit = { report in
+            guard restoreGeneration == BackupRuntimeState.generation else { return false }
+            let isShelved = library.books.contains { $0.bookUrl == requestedBook.bookUrl && $0.origin == requestedBook.origin }
+            guard isShelved else { return !wasShelved }
+            return await library.commitPreparedUpdate(requestedBook: requestedBook, report: report)
+        }
+        if forceRefresh {
+            await refresh(sources: sources, persistDirectory: false, commitSourceSwitch: commitSwitch, commitPreparedUpdate: commitUpdate)
+        } else if state == .idle {
+            await load(sources: sources, persistDirectory: false, runPreUpdateScript: wasShelved,
+                       commitSourceSwitch: commitSwitch, commitPreparedUpdate: commitUpdate)
+        }
+        guard !Task.isCancelled, restoreGeneration == BackupRuntimeState.generation else { return }
+        restoreLatestProgress(in: library)
+    }
+
+    private func observeShelf(_ library: BookLibraryModel) {
+        guard observedLibrary !== library else { return }
+        observedLibrary = library
+        switchedShelfURL = nil
+        shelfURLSubscription = library.bookURLChanges.sink { [weak self] change in
+            guard let self, (switchedShelfURL ?? book.bookUrl) == change.from else { return }
+            switchedShelfURL = change.to == book.bookUrl ? nil : change.to
+        }
+    }
+
+    func readerDidFinish(_ reader: ReaderViewModel, openedFrom original: Book, in library: BookLibraryModel) {
+        guard !BackupRuntimeState.isRestoring else { return }
+        let sameEdition = reader.book.bookUrl == book.bookUrl && reader.book.origin == book.origin
+        guard sameEdition || (original.bookUrl == book.bookUrl && original.origin == book.origin) else { return }
+        if !sameEdition {
+            applySourceSwitch(.init(book: reader.book, chapters: reader.chapters, exactChapterMatch: true), source: reader.imageSource)
+        }
+        restoreLatestProgress(in: library)
+    }
+
+    private func restoreLatestProgress(in library: BookLibraryModel) {
+        if let stored = library.books.first(where: { $0.bookUrl == book.bookUrl && $0.origin == book.origin }) {
+            restoreUserSettings(from: stored)
+            restoreReadingProgress(from: stored)
+        } else {
+            restoreReadingProgress(library.pendingReadingProgress(for: book))
+        }
+    }
+
     func load(sources: [BookSource] = [], persistDirectory: Bool = true, runPreUpdateScript: Bool? = nil, forceRefresh: Bool = false,
               commitSourceSwitch: SourceSwitchCommit? = nil, commitPreparedUpdate: PreparedUpdateCommit? = nil) async {
         guard state == .idle else { return }
         loadGeneration &+= 1
         let generation = loadGeneration
         state = .loading
-        usedStoredDirectory = false
         if searchBook == nil || restoredShelfBook {
             let stored = await updateCoordinator.storedChapters(bookURL: book.bookUrl)
             guard acceptsLoad(generation) else { return }
             if !stored.isEmpty {
-                chapters = stored
-                state = .ready
+                if chapters.isEmpty || !forceRefresh { chapters = stored }
+                if !forceRefresh { state = .ready }
                 if !forceRefresh, BookshelfReadViewModel.matchesReadingProgress(book, chapters: stored) {
-                    usedStoredDirectory = true
                     return
                 }
             }
@@ -120,19 +183,25 @@ final class BookDetailViewModel: ObservableObject {
         let toc = await updateCoordinator.refresh(book: book, source: source, persistDirectory: persistDirectory,
                                                   runPreUpdateScript: runPreUpdateScript ?? (searchBook == nil), isFromBookInfo: searchBook != nil)
         guard acceptsLoad(generation) else { return }
-        if toc.refreshed, toc.book.bookUrl != oldBookURL, let commitPreparedUpdate,
-           !(await commitPreparedUpdate(toc)) {
-            diagnostics += toc.diagnostics
-            diagnostics.append(.init(severity: .error, code: "toc.persistence",
-                message: "更新后的书籍地址保存失败，已保留原书籍和阅读位置。", rule: oldBookURL))
-            state = chapters.isEmpty ? .failed : .ready
-            return
+        if toc.refreshed, let commitPreparedUpdate {
+            let committed = await commitPreparedUpdate(toc)
+            guard acceptsLoad(generation) else { return }
+            if !committed {
+                diagnostics += toc.diagnostics
+                diagnostics.append(.init(severity: .error, code: "toc.persistence",
+                    message: "目录保存失败，已保留原书籍和阅读位置。", rule: oldBookURL))
+                state = chapters.isEmpty ? .failed : .ready
+                return
+            }
         }
         guard acceptsLoad(generation) else { return }
         if !toc.chapters.isEmpty { chapters = toc.chapters }
         diagnostics += toc.diagnostics
         book = toc.book
-        if book.bookUrl != oldBookURL { searchBook = nil }
+        if book.bookUrl != oldBookURL {
+            searchBook = nil
+            switchedShelfURL = nil
+        }
         if !chapters.isEmpty {
             state = .ready
             return
@@ -162,19 +231,13 @@ final class BookDetailViewModel: ObservableObject {
 
     func applySourceSwitch(_ report: BookSourceSwitchReport, source: BookSource) {
         loadGeneration &+= 1
+        switchedShelfURL = nil
         searchBook = nil
         book = report.book
         chapters = report.chapters
         diagnostics = report.diagnostics
         self.source = source
         state = .ready
-    }
-
-    func toggleCanUpdate() { book.canUpdate.toggle() }
-
-    func reportDirectorySaveFailure(_ message: String?) {
-        diagnostics.append(.init(severity: .error, code: "toc.persistence",
-            message: message ?? "目录保存失败，已保留原有缓存。", rule: book.bookUrl))
     }
 
     func restoreLibraryBook(from stored: Book, sources: [BookSource] = []) {
@@ -190,12 +253,12 @@ final class BookDetailViewModel: ObservableObject {
         book.originName = source.bookSourceName
     }
 
-    func restoreSourceAfterReading(from books: [Book], sources: [BookSource]) {
+    private func restoreSourceAfterReading(from books: [Book], sources: [BookSource]) {
         guard state == .ready,
-              let stored = books.first(where: { $0.bookUrl == book.bookUrl })
-                ?? books.first(where: { $0.name == book.name && $0.author == book.author }),
+              let stored = books.first(where: { $0.bookUrl == (switchedShelfURL ?? book.bookUrl) }),
               stored.bookUrl != book.bookUrl || stored.origin != book.origin,
               let source = sources.first(where: { $0.id == stored.origin }) else { return }
+        switchedShelfURL = nil
         book = stored
         self.source = source
         searchBook = nil
@@ -217,7 +280,15 @@ final class BookDetailViewModel: ObservableObject {
     }
 
     func restoreReadingProgress(from stored: Book) {
-        guard stored.bookUrl == book.bookUrl, stored.durChapterTime > book.durChapterTime else { return }
+        guard stored.bookUrl == book.bookUrl, stored.origin == book.origin else { return }
+        restoreReadingProgress(BookProgress(book: stored))
+    }
+
+    private func restoreReadingProgress(_ progress: BookProgress?) {
+        guard let stored = progress, stored.durChapterTime >= book.durChapterTime else { return }
+        if stored.durChapterTime == book.durChapterTime,
+           stored.durChapterIndex == book.durChapterIndex, stored.durChapterPos == book.durChapterPos,
+           stored.durChapterTitle == book.durChapterTitle { return }
         let chapterIndex = stored.durChapterTitle.flatMap { title in
             let position = min(max(stored.durChapterIndex, 0), max(chapters.count - 1, 0))
             return chapters.indices.filter { !chapters[$0].isVolume && chapters[$0].title == title }
@@ -232,7 +303,6 @@ final class BookDetailViewModel: ObservableObject {
 
     func refresh(sources: [BookSource] = [], persistDirectory: Bool = true,
                  commitSourceSwitch: SourceSwitchCommit? = nil, commitPreparedUpdate: PreparedUpdateCommit? = nil) async {
-        chapters = []
         diagnostics = []
         state = .idle
         await load(sources: sources, persistDirectory: persistDirectory, runPreUpdateScript: true, forceRefresh: true,

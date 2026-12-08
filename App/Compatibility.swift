@@ -280,6 +280,51 @@ struct ReadingImportPicker: UIViewControllerRepresentable {
     }
 }
 
+final class SecurityScopedImportURL: @unchecked Sendable {
+    let url: URL
+    private let hasSecurityScope: Bool
+
+    init(url: URL) {
+        self.url = url
+        hasSecurityScope = url.startAccessingSecurityScopedResource()
+    }
+
+    deinit {
+        if hasSecurityScope { url.stopAccessingSecurityScopedResource() }
+    }
+
+    var isDirectory: Bool {
+        if url.hasDirectoryPath { return true }
+        return (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+    }
+
+    func readData(maximumSize: Int? = nil) throws -> Data {
+        var coordinationError: NSError?
+        var readResult: Result<Data, Error>?
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinatedURL in
+            readResult = Result {
+                guard let maximumSize else { return try Data(contentsOf: coordinatedURL) }
+                guard maximumSize >= 0 else { throw CocoaError(.fileReadTooLarge) }
+                let handle = try FileHandle(forReadingFrom: coordinatedURL)
+                defer { try? handle.close() }
+                var data = Data()
+                while true {
+                    try Task.checkCancellation()
+                    let remaining = maximumSize - data.count
+                    let chunk = try handle.read(upToCount: min(remaining, 1_048_575) + 1) ?? Data()
+                    if chunk.isEmpty { return data }
+                    guard chunk.count <= remaining else { throw CocoaError(.fileReadTooLarge) }
+                    data.append(chunk)
+                }
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        guard let readResult else { throw CocoaError(.fileReadUnknown) }
+        return try readResult.get()
+    }
+}
+
 enum ReadingSheetDetent { case medium, large }
 
 extension View {
@@ -322,6 +367,7 @@ extension View {
             scrollContentBackground(.hidden)
         } else {
             background(ReadingUIKitConfiguration { controller in
+                @MainActor
                 func clearTables(in view: UIView) {
                     if let table = view as? UITableView { table.backgroundColor = .clear }
                     for child in view.subviews { clearTables(in: child) }
@@ -364,11 +410,25 @@ extension View {
             toolbarBackground(ReadingTheme.canvas, for: .tabBar).toolbarBackground(.visible, for: .tabBar)
         } else {
             background(ReadingUIKitConfiguration { controller in
+                // A TabView background is a sibling of its tab controller on iOS 15.
+                let tabs = controller.tabBarController
+                    ?? controller.parent?.children.compactMap { $0 as? UITabBarController }.first
+                guard let tabBar = tabs?.tabBar else { return }
                 let appearance = UITabBarAppearance()
                 appearance.configureWithOpaqueBackground()
                 appearance.backgroundColor = UIColor(ReadingTheme.canvas)
-                controller.tabBarController?.tabBar.standardAppearance = appearance
-                controller.tabBarController?.tabBar.scrollEdgeAppearance = appearance
+                let accent = UIColor(ReadingTheme.accent)
+                for layout in [
+                    appearance.stackedLayoutAppearance,
+                    appearance.inlineLayoutAppearance,
+                    appearance.compactInlineLayoutAppearance
+                ] {
+                    layout.selected.iconColor = accent
+                    layout.selected.titleTextAttributes[.foregroundColor] = accent
+                }
+                tabBar.tintColor = accent
+                tabBar.standardAppearance = appearance
+                tabBar.scrollEdgeAppearance = appearance
             })
         }
     }
@@ -429,15 +489,15 @@ extension View {
 }
 
 private struct ReadingUIKitConfiguration: UIViewControllerRepresentable {
-    let configure: (UIViewController) -> Void
+    let configure: @MainActor (UIViewController) -> Void
 
     func makeUIViewController(context: Context) -> Controller { Controller(configure: configure) }
     func updateUIViewController(_ controller: Controller, context: Context) { controller.configure = configure }
 
     final class Controller: UIViewController {
-        var configure: (UIViewController) -> Void
+        var configure: @MainActor (UIViewController) -> Void
 
-        init(configure: @escaping (UIViewController) -> Void) {
+        init(configure: @escaping @MainActor (UIViewController) -> Void) {
             self.configure = configure
             super.init(nibName: nil, bundle: nil)
         }
@@ -446,6 +506,13 @@ private struct ReadingUIKitConfiguration: UIViewControllerRepresentable {
         override func loadView() { view = UIView(); view.isUserInteractionEnabled = false }
         override func viewWillAppear(_ animated: Bool) { super.viewWillAppear(animated); configure(self) }
         override func viewDidLayoutSubviews() { super.viewDidLayoutSubviews(); configure(self) }
+
+        override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+            super.traitCollectionDidChange(previousTraitCollection)
+            if isViewLoaded, traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) {
+                configure(self)
+            }
+        }
     }
 }
 

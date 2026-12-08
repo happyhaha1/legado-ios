@@ -1,6 +1,93 @@
 import SwiftUI
 import UIKit
 
+struct ReaderIllustration: Hashable {
+    let range: NSRange
+    let address: String
+}
+
+private final class ReaderIllustrationAttachment: NSTextAttachment {
+    let illustration: ReaderIllustration
+    let renderedRange: NSRange
+    let characterIndex: Int
+    var didRequest = false
+    var task: Task<Void, Never>?
+    var picture: UIImage?
+    private var drawing: UIImage?
+
+    init(_ illustration: ReaderIllustration, renderedRange: NSRange, characterIndex: Int) {
+        self.illustration = illustration
+        self.renderedRange = renderedRange
+        self.characterIndex = characterIndex
+        super.init(data: nil, ofType: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func refreshDrawing() { drawing = nil }
+
+    override func image(forBounds imageBounds: CGRect, textContainer: NSTextContainer?, characterIndex: Int) -> UIImage? {
+        let size = imageBounds.size
+        guard size.width >= 1, size.height >= 1 else { return nil }
+        if let drawing, drawing.size == size { return drawing }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        let rendered = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            if let picture {
+                let scale = min(size.width / picture.size.width, size.height / picture.size.height)
+                let width = picture.size.width * scale, height = picture.size.height * scale
+                picture.draw(in: CGRect(x: (size.width - width) / 2, y: (size.height - height) / 2,
+                                        width: width, height: height))
+            } else {
+                let label = (didRequest && task == nil ? "插图加载失败" : "插图加载中…") as NSString
+                let attributes: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 13), .foregroundColor: UIColor.secondaryLabel
+                ]
+                let labelSize = label.size(withAttributes: attributes)
+                label.draw(at: CGPoint(x: (size.width - labelSize.width) / 2, y: (size.height - labelSize.height) / 2),
+                           withAttributes: attributes)
+            }
+        }
+        drawing = rendered
+        return rendered
+    }
+
+    /// Keep both ranges so progress and bookmarks still address the source text
+    /// after each image tag becomes a single attachment glyph.
+    static func body(_ text: String, illustrations: [ReaderIllustration],
+                     attributes: [NSAttributedString.Key: Any]) -> (NSAttributedString, [ReaderIllustrationAttachment]) {
+        guard !illustrations.isEmpty else { return (NSAttributedString(string: text, attributes: attributes), []) }
+        let original = text as NSString
+        let body = NSMutableAttributedString(string: "")
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        let imageAttributes: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 1), .paragraphStyle: paragraph]
+        var cursor = 0
+        var attachments: [ReaderIllustrationAttachment] = []
+        for illustration in illustrations {
+            let start = illustration.range.location, end = NSMaxRange(illustration.range)
+            guard start >= cursor, end > start, end <= original.length else { continue }
+            let leadingBreak = start > cursor && original.character(at: start - 1) != 10
+            let trailingBreak = end == original.length || original.character(at: end) != 10
+            body.append(NSAttributedString(string: original.substring(with: NSRange(location: cursor, length: start - cursor)),
+                                           attributes: attributes))
+            let renderedStart = body.length
+            if leadingBreak { body.append(NSAttributedString(string: "\n", attributes: attributes)) }
+            let attachment = ReaderIllustrationAttachment(illustration,
+                renderedRange: NSRange(location: renderedStart, length: 1 + (leadingBreak ? 1 : 0) + (trailingBreak ? 1 : 0)),
+                characterIndex: body.length)
+            var attachmentAttributes = imageAttributes
+            attachmentAttributes[.attachment] = attachment
+            body.append(NSAttributedString(string: "\u{FFFC}", attributes: attachmentAttributes))
+            body.append(NSAttributedString(string: "\n", attributes: imageAttributes))
+            cursor = end + (trailingBreak ? 0 : 1)
+            attachments.append(attachment)
+        }
+        body.append(NSAttributedString(string: original.substring(from: cursor), attributes: attributes))
+        return (body, attachments)
+    }
+}
+
 struct ReaderTextPage {
     let offset: CGFloat
     let height: CGFloat
@@ -216,12 +303,14 @@ struct ReaderPageTurnContainer<Content: View>: UIViewControllerRepresentable {
 
 private final class ReaderLayoutTextView: UITextView {
     var onLayout: ((UITextView) -> Void)?
+    var beforeLayout: ((UITextView) -> Void)?
     var spreadGap: CGFloat?
     private var reportedSize = CGSize.zero
     private var reportedContentSize = CGSize.zero
 
     override func layoutSubviews() {
         applySpreadContainer()
+        beforeLayout?(self)
         super.layoutSubviews()
         guard bounds.width > 0, bounds.height > 0,
               bounds.size != reportedSize || contentSize != reportedContentSize else { return }
@@ -384,6 +473,8 @@ struct ReaderTextView: UIViewRepresentable {
     var pageTurnSurface: ReaderPageTurnSurface?
     var pageBackgroundImage: UIImage?
     var pagePaperColor: UIColor?
+    var illustrations: [ReaderIllustration] = []
+    var loadIllustration: ((String) async throws -> UIImage)?
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -395,6 +486,10 @@ struct ReaderTextView: UIViewRepresentable {
             view = ReaderLayoutTextView(usingTextLayoutManager: false)
         } else {
             view = ReaderLayoutTextView(frame: .zero)
+        }
+        view.beforeLayout = { [weak coordinator = context.coordinator] view in
+            guard let coordinator, !coordinator.isApplyingContent else { return }
+            coordinator.sizeIllustrations(in: view)
         }
         view.onLayout = { [weak coordinator = context.coordinator] view in
             guard let coordinator, !coordinator.parent.holdsDisplayedPage, !coordinator.isApplyingContent else { return }
@@ -461,7 +556,8 @@ struct ReaderTextView: UIViewRepresentable {
         let adjacentContentKey = "\(showsPrevious)|\(previousTitle ?? "")|\(previousText)|\(showsContinuation)|\(continuationTitle ?? "")|\(continuationText)".hashValue
         let displaysTitle = titleMode != 2 || isVolume
         let titlePrefix = displaysTitle && !title.isEmpty ? title + "\n" : ""
-        let styleKey = "\(contentKey)|\(adjacentContentKey)|\(title)|\(isVolume)|\(fontSize)|\(fontPath)|\(fontRevision)|\(letterSpacing)|\(lineSpacing)|\(paragraphSpacing)|\(paragraphIndent)|\(paddingLeft)|\(paddingRight)|\(paddingTop)|\(paddingBottom)|\(headerInset)|\(footerInset)|\(fontWeight)|\(titleMode)|\(titleSize)|\(titleTopSpacing)|\(titleBottomSpacing)|\(underlineMode)|\(isSelectable)|\(fullJustify)|\(effectivePageAnimation)|\(spreadGap ?? -1)|\(foregroundColor.hash)"
+        let baseStyleKey = "\(contentKey)|\(adjacentContentKey)|\(title)|\(isVolume)|\(fontSize)|\(fontPath)|\(fontRevision)|\(letterSpacing)|\(lineSpacing)|\(paragraphSpacing)|\(paragraphIndent)|\(paddingLeft)|\(paddingRight)|\(paddingTop)|\(paddingBottom)|\(headerInset)|\(footerInset)|\(fontWeight)|\(titleMode)|\(titleSize)|\(titleTopSpacing)|\(titleBottomSpacing)|\(underlineMode)|\(isSelectable)|\(fullJustify)|\(effectivePageAnimation)|\(spreadGap ?? -1)|\(foregroundColor.hash)"
+        let styleKey = illustrations.isEmpty ? baseStyleKey : "\(baseStyleKey)|\(illustrations.hashValue)"
         if chapterChanged || context.coordinator.styleKey != styleKey {
             if context.coordinator.shouldDeferRender(in: view) {
                 context.coordinator.needsDeferredRender = true
@@ -497,7 +593,8 @@ struct ReaderTextView: UIViewRepresentable {
                 rendered.append(NSAttributedString(string: titlePrefix, attributes: typography.headingAttributes))
             }
             context.coordinator.renderedPrefixLength = rendered.length
-            rendered.append(NSAttributedString(string: text, attributes: bodyAttributes))
+            let (body, illustrations) = ReaderIllustrationAttachment.body(text, illustrations: illustrations, attributes: bodyAttributes)
+            rendered.append(body)
             context.coordinator.currentBodyEnd = rendered.length
             if showsContinuation {
                 rendered.append(NSAttributedString(string: "\n\n", attributes: bodyAttributes))
@@ -518,11 +615,13 @@ struct ReaderTextView: UIViewRepresentable {
                     bottom: CGFloat(paddingBottom + footerInset),
                     right: CGFloat(paddingRight)
                 )
-                if let layoutView = view as? ReaderLayoutTextView, layoutView.spreadGap != spreadGap {
+                if let layoutView = view as? ReaderLayoutTextView,
+                   layoutView.spreadGap != spreadGap || !illustrations.isEmpty {
                     layoutView.spreadGap = spreadGap
                     layoutView.applySpreadContainer()
                 }
                 view.textStorage.setAttributedString(rendered)
+                context.coordinator.replaceIllustrations(illustrations, in: view)
                 context.coordinator.isApplyingContent = false
                 // Publish the new text height before scrolling: right after
                 // setAttributedString the scroll view still reports the previous
@@ -604,6 +703,8 @@ struct ReaderTextView: UIViewRepresentable {
         var renderedPrefixLength = 0
         var currentSectionStart = 0
         var currentBodyEnd = 0
+        private var illustrations: [ReaderIllustrationAttachment] = []
+        private var illustrationSize = CGSize.zero
         var previousBodyStart: Int?
         var previousBodyEnd: Int?
         var continuationSectionStart: Int?
@@ -646,6 +747,8 @@ struct ReaderTextView: UIViewRepresentable {
         private var curlAmount: CGFloat = 0
         /// Only a finger-driven leaf accepts tracking; a tap's leaf settles on its own.
         private var curlTracksFinger = false
+        /// The turn's destination is already in the live text view, under the leaf that covers it.
+        private var curlCommitted = false
         private var lastReportedPage: Int?
         private var isScrollMode = false
         /// Idle-prepared whole pages and atlases for the current, previous and
@@ -794,6 +897,7 @@ struct ReaderTextView: UIViewRepresentable {
             isAutoReadPaused = true
         }
         func invalidate() {
+            illustrations.forEach { $0.task?.cancel() }
             preparedTurns.removeAll()
             ReaderCurlTurn.clearCache(for: preparedTurns.renderer)
             layoutGeneration &+= 1
@@ -802,6 +906,7 @@ struct ReaderTextView: UIViewRepresentable {
             resetAutoPage()
             curlTurn?.cancelImmediately()
             curlTurn = nil
+            curlCommitted = false
             isTurningPage = false
             displayLink?.invalidate()
             displayLink = nil
@@ -837,6 +942,83 @@ struct ReaderTextView: UIViewRepresentable {
 
         func positionForReflow(in view: UITextView) -> Int {
             pendingPagePosition ?? viewportAnchor ?? contentCharacter(at: view.contentOffset, in: view)
+        }
+
+        fileprivate func replaceIllustrations(_ replacements: [ReaderIllustrationAttachment], in view: UITextView) {
+            for attachment in illustrations { attachment.task?.cancel() }
+            illustrations = replacements
+            illustrationSize = .zero
+            sizeIllustrations(in: view)
+        }
+
+        fileprivate func sizeIllustrations(in view: UITextView) {
+            guard !illustrations.isEmpty, view.bounds.width > 0, view.bounds.height > 0 else { return }
+            let width = max(floor(view.textContainer.size.width - 2 * view.textContainer.lineFragmentPadding), 1)
+            // A point of baseline leading remains even with the small attachment font.
+            let height = max(min(width, floor(readingViewportHeight(for: view) - 2)), 1)
+            let size = CGSize(width: width, height: height)
+            guard size != illustrationSize else { return }
+            illustrationSize = size
+            paginationKey = ""
+            for attachment in illustrations {
+                attachment.bounds = CGRect(origin: .zero, size: size)
+                attachment.refreshDrawing()
+                view.layoutManager.invalidateLayout(forCharacterRange: attachmentRange(attachment), actualCharacterRange: nil)
+            }
+        }
+
+        private func attachmentRange(_ attachment: ReaderIllustrationAttachment) -> NSRange {
+            NSRange(location: renderedPrefixLength + attachment.characterIndex, length: 1)
+        }
+
+        private func loadNearbyIllustrations(in view: UITextView) {
+            guard !illustrations.isEmpty, let load = parent.loadIllustration,
+                  !parent.holdsDisplayedPage, !isApplyingContent else { return }
+            let pages = pages(in: view)
+            guard !pages.isEmpty else { return }
+            let index = pageIndex(in: view, pages: pages)
+            let reach = isSpreadPaged ? 2 : 1
+            let span = NSUnionRange(pages[max(0, index - reach)].characterRange,
+                                    pages[min(index + 2 * reach - 1, pages.count - 1)].characterRange)
+            for attachment in illustrations where !attachment.didRequest && NSLocationInRange(attachmentRange(attachment).location, span) {
+                let address = attachment.illustration.address
+                attachment.didRequest = true
+                attachment.task = Task { [weak self, weak view, weak attachment] in
+                    let picture = try? await load(address)
+                    guard !Task.isCancelled, let self, let view, let attachment else { return }
+                    attachment.task = nil
+                    attachment.picture = picture
+                    attachment.refreshDrawing()
+                    view.layoutManager.invalidateDisplay(forCharacterRange: self.attachmentRange(attachment))
+                    view.setNeedsDisplay()
+                    self.spreadPageView?.setNeedsDisplay()
+                    self.preparedTurns.removeAll()
+                    ReaderCurlTurn.clearCache(for: self.preparedTurns.renderer)
+                    self.scheduleCurlPrewarm(in: view)
+                }
+            }
+        }
+
+        private func renderedBodyOffset(_ displayOffset: Int) -> Int {
+            var shift = 0
+            for attachment in illustrations {
+                let range = attachment.illustration.range
+                if displayOffset < range.location { break }
+                if displayOffset < NSMaxRange(range) { return attachment.characterIndex }
+                shift = NSMaxRange(attachment.renderedRange) - NSMaxRange(range)
+            }
+            return displayOffset + shift
+        }
+
+        private func displayBodyOffset(_ renderedOffset: Int) -> Int {
+            var shift = 0
+            for attachment in illustrations {
+                let range = attachment.renderedRange
+                if renderedOffset < range.location { break }
+                if renderedOffset < NSMaxRange(range) { return attachment.illustration.range.location }
+                shift = NSMaxRange(attachment.illustration.range) - NSMaxRange(range)
+            }
+            return renderedOffset + shift
         }
 
         func scroll(to characterPosition: Int, in view: UITextView, preservingAnchor: Bool = false) {
@@ -888,7 +1070,8 @@ struct ReaderTextView: UIViewRepresentable {
             let pages = pages(in: view)
             guard !pages.isEmpty else { return }
             let location = ReaderPositionResolver.renderedLocation(
-                position: position, prefixLength: renderedPrefixLength, renderedLength: view.textStorage.length
+                position: renderedBodyOffset(min(position, parent.text.utf16.count)),
+                prefixLength: renderedPrefixLength, renderedLength: view.textStorage.length
             )
             // Chapter start includes the heading, even when it fills a page of its own.
             var index = position == 0 ? 0 : pages.firstIndex { NSLocationInRange(location, $0.characterRange) }
@@ -933,7 +1116,8 @@ struct ReaderTextView: UIViewRepresentable {
             let pages = pages(in: view)
             guard !pages.isEmpty else { return }
             let location = ReaderPositionResolver.renderedLocation(
-                position: anchor, prefixLength: renderedPrefixLength, renderedLength: view.textStorage.length
+                position: renderedBodyOffset(min(anchor, parent.text.utf16.count)),
+                prefixLength: renderedPrefixLength, renderedLength: view.textStorage.length
             )
             var index = anchor == 0 ? 0 : pages.firstIndex { NSLocationInRange(location, $0.characterRange) }
                 ?? pages.count - 1
@@ -1126,13 +1310,9 @@ struct ReaderTextView: UIViewRepresentable {
             let viewportHeight = readingViewportHeight(for: view)
             // UITextView lays out one continuous document. Hide neighboring
             // lines in the per-page margins instead of showing partial lines.
-            var bandHeight = min(page.height, viewportHeight)
+            let bandHeight = min(page.height, viewportHeight)
             let path: UIBezierPath
             if isSpreadPaged {
-                let leading = spreadLeadingIndex(in: view, pages: pages)
-                if pages.indices.contains(leading + 1) {
-                    bandHeight = min(max(page.height, pages[leading + 1].height), viewportHeight)
-                }
                 let pageWidth = max((view.bounds.width - max(parent.spreadGap ?? 0, 0)) / 2, 1)
                 path = UIBezierPath(rect: CGRect(
                     x: view.bounds.minX, y: view.bounds.minY + view.textContainerInset.top,
@@ -1177,7 +1357,7 @@ struct ReaderTextView: UIViewRepresentable {
 
         func contentCharacter(at offset: CGPoint, in view: UITextView) -> Int {
             let character = renderedCharacter(at: offset, in: view)
-            return min(max(character - renderedPrefixLength, 0), parent.text.utf16.count)
+            return min(displayBodyOffset(max(character - renderedPrefixLength, 0)), parent.text.utf16.count)
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -1199,6 +1379,9 @@ struct ReaderTextView: UIViewRepresentable {
                 if abs(delta) > 0.5 { dragDirection = delta > 0 ? 1 : -1 }
                 lastDragOffsetY = scrollView.contentOffset.y
             }
+            // A curl turn owns the page until it lands: the offset only moves under its leaf, and
+            // reporting or reflowing here would announce a page the leaf has not uncovered yet.
+            if curlTurn != nil { return }
             let metrics = pageMetrics(for: view)
             reportPage(in: view)
             if let lastReportedPage, lastReportedPage != metrics.current {
@@ -1270,6 +1453,7 @@ struct ReaderTextView: UIViewRepresentable {
         func reportPage(in view: UITextView) {
             guard view.bounds.width > 0, view.bounds.height > 0 else { return }
             updatePageMask(in: view)
+            loadNearbyIllustrations(in: view)
             let metrics = pageMetrics(for: view)
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-uiPagingDiagnostics") {
@@ -1463,15 +1647,35 @@ struct ReaderTextView: UIViewRepresentable {
             curlWidth = width
             curlAmount = 0
             isTurningPage = true
+            curlCommitted = false
             curlTracksFinger = !tap
             if tap {
                 let generation = layoutGeneration
                 turn.held(at: min(max(curlGrabY, 0.05), 0.95))
+                // The destination goes into the live text view now, under the opaque leaf: the
+                // leaf settles in a few frames and TextKit has to have painted the page it
+                // uncovers by then, not after it.
+                commitTurnTarget(in: view)
                 turn.settle(landed: true, velocity: 2) { [weak self, weak view] in
                     guard let self, let view else { return }
                     self.finishTurn(landed: true, generation: generation, in: view)
                 }
             }
+            return true
+        }
+
+        /// Puts the page the leaf is heading for into the live text view while the opaque leaf
+        /// still covers the surface, so the glyphs are painted before it lifts. One commit per
+        /// turn: the settle's completion finds it done.
+        @discardableResult
+        private func commitTurnTarget(in view: UITextView) -> Bool {
+            guard !curlCommitted else { return false }
+            curlCommitted = true
+            isApplyingContent = true
+            view.setContentOffset(CGPoint(x: 0, y: curlDestinationOffset), animated: false)
+            view.layoutIfNeeded()
+            updateSpreadTrailingPage(in: view)
+            isApplyingContent = false
             return true
         }
 
@@ -1481,27 +1685,33 @@ struct ReaderTextView: UIViewRepresentable {
             turnInputUptime = nil
             guard layoutGeneration == generation else {
                 curlTurn = nil
+                curlCommitted = false
                 isTurningPage = false
                 return
             }
-            isApplyingContent = true
-            view.setContentOffset(
-                CGPoint(x: 0, y: landed ? curlDestinationOffset : curlOriginOffset),
-                animated: false
-            )
-            view.layoutIfNeeded()
-            updateSpreadTrailingPage(in: view)
             if landed {
+                // Whoever committed the destination under the leaf has nothing left here; a turn
+                // that settled without that commit still puts its page in now, while the settled
+                // leaf covers the surface.
+                commitTurnTarget(in: view)
                 let character = contentCharacter(at: view.contentOffset, in: view)
                 viewportAnchor = character
                 reflowedPage = nil
                 parent.readerPosition = character
+            } else {
+                // The leaf went back to its own page: the text view never left it.
+                curlCommitted = false
+                isApplyingContent = true
+                view.setContentOffset(CGPoint(x: 0, y: curlOriginOffset), animated: false)
+                view.layoutIfNeeded()
+                updateSpreadTrailingPage(in: view)
+                isApplyingContent = false
             }
-            isApplyingContent = false
             reportPage(in: view)
             reportPageRanges(in: view)
             publishPageMetrics(in: view)
             curlTurn = nil
+            curlCommitted = false
             curlTracksFinger = false
             isTurningPage = false
         }
@@ -1562,9 +1772,9 @@ struct ReaderTextView: UIViewRepresentable {
             var ranges: [NSRange] = []
             for page in pages(in: view) {
                 let characterRange = page.characterRange
-                let start = max(characterRange.location - renderedPrefixLength, 0)
+                let start = displayBodyOffset(max(characterRange.location - renderedPrefixLength, 0))
                 let end = min(
-                    characterRange.location + characterRange.length - renderedPrefixLength,
+                    displayBodyOffset(max(NSMaxRange(characterRange) - renderedPrefixLength, 0)),
                     parent.text.utf16.count
                 )
                 ranges.append(NSRange(location: start, length: max(end - start, 0)))
@@ -1789,6 +1999,9 @@ struct ReaderTextView: UIViewRepresentable {
             let landed = !cancelled && ReaderCurlGesture.lands(amount: curlAmount, rate: rate,
                                                                reversed: curlReversed)
             let generation = layoutGeneration
+            // A landed drag commits its page while the leaf still covers the surface; the spring
+            // only lands what is already painted. A cancelled one never touched the live page.
+            if landed { commitTurnTarget(in: view) }
             turn.settle(landed: landed, velocity: rate) { [weak self, weak view] in
                 guard let self, let view else { return }
                 self.finishTurn(landed: landed, generation: generation, in: view)

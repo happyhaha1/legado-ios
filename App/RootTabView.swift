@@ -175,6 +175,7 @@ private struct BookshelfView: View {
     @State private var showsBookOrder = false
     @AppStorage("bookshelfLayout") private var bookshelfLayout = "grid3"
     @AppStorage("bookshelfSort") private var bookshelfSort = 0
+    @State private var showsFileManagement = false
 
     private var selectedGroup: BookGroup {
         library.visibleGroups.first(where: { $0.id == selectedGroupID })
@@ -314,6 +315,9 @@ private struct BookshelfView: View {
             Button("好") { library.clearUpdateMessage() }
         } message: {
             Text(library.updateMessage ?? "")
+        }
+        .readingNavigationDestination(isPresented: $showsFileManagement) {
+            FileManagementView()
         }
     }
 
@@ -457,11 +461,7 @@ private struct BookshelfView: View {
                 layoutButton("\(count) 列宫格", value: "grid\(count)")
             }
         }
-        NavigationLink {
-            FileManagementView()
-        } label: {
-            Label("文件管理", systemImage: "folder")
-        }
+        Button("文件管理", systemImage: "folder") { showsFileManagement = true }
     }
 
     private var bookshelfGroups: some View {
@@ -570,6 +570,7 @@ private struct BookshelfBookLink: View {
     let grid: Bool
     let open: () -> Void
     @State private var showsGroupSelector = false
+    @State private var showsCoverPicker = false
 
     private var source: BookSource? { sources.sources.first { $0.bookSourceUrl == book.origin } }
 
@@ -587,12 +588,18 @@ private struct BookshelfBookLink: View {
                 Label("书籍信息", systemImage: "info.circle")
             }
             Button("移至分组", systemImage: "rectangle.3.group") { showsGroupSelector = true }
+            Button("更换封面", systemImage: "photo") { showsCoverPicker = true }
             Button("移出书架", systemImage: "trash", role: .destructive) {
                 Task { await library.remove(bookURL: book.bookUrl) }
             }
         }
         .sheet(isPresented: $showsGroupSelector) {
             BookGroupSelectView(book: book).environmentObject(library)
+        }
+        .sheet(isPresented: $showsCoverPicker) {
+            BookCoverPicker(book: book)
+                .environmentObject(library)
+                .environmentObject(sources)
         }
     }
 }
@@ -606,7 +613,7 @@ private struct BookshelfGridItem: View {
                 BookCoverArtwork(
                     title: book.name,
                     author: book.author,
-                    remoteURL: book.coverUrl,
+                    remoteURL: book.displayCoverURL,
                     width: geometry.size.width,
                     height: geometry.size.height
                 )
@@ -694,7 +701,7 @@ private struct ContinueReadingCard: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if !dynamicTypeSize.isAccessibilitySize {
-                BookCoverArtwork(title: book.name, author: book.author, remoteURL: book.coverUrl, width: 94, height: 140)
+                BookCoverArtwork(title: book.name, author: book.author, remoteURL: book.displayCoverURL, width: 94, height: 140)
             }
         }
         .padding(20)
@@ -1023,7 +1030,7 @@ private struct BookshelfRow: View {
             BookCoverArtwork(
                 title: book.name,
                 author: book.author,
-                remoteURL: book.coverUrl,
+                remoteURL: book.displayCoverURL,
                 width: compact ? 40 : coverWidth,
                 height: compact ? 56 : coverWidth * 1.42
             )
@@ -1067,12 +1074,14 @@ struct SearchView: View {
     @State private var keyword: String
     @StateObject private var model = SearchViewModel()
     @State private var showsScope = false
+    @State private var showsSourceManagement = false
     @State private var selectedGroups = Set<String>()
     @State private var selectedSourceID: String?
     @State private var didStartInitialSearch = false
     @State private var searchIsPresented = false
     @State private var visibleResultIDs = Set<String>()
     @AppStorage("precisionSearch") private var precisionSearch = false
+    @AppStorage("searchSortBySourceCount") private var sortsBySourceCount = false
 
     init(fixedSource: BookSource? = nil, initialKeyword: String = "") {
         self.fixedSource = fixedSource
@@ -1127,7 +1136,9 @@ struct SearchView: View {
             didStartInitialSearch = true
             startSearch()
         }
+        .onChange(of: sortsBySourceCount) { model.sortsBySourceCount = $0 }
         .task {
+            model.sortsBySourceCount = sortsBySourceCount
             await model.loadSearchKeywords()
             if initialKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 searchIsPresented = true
@@ -1140,12 +1151,10 @@ struct SearchView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Toggle("精准搜索", isOn: $precisionSearch)
+                    Toggle("仅按来源数降序", isOn: $sortsBySourceCount)
+                        .accessibilityIdentifier("search.sortBySourceCount")
                     Button("分组或书源", systemImage: "scope") { showsScope = true }
-                    NavigationLink {
-                        SourceManagementView()
-                    } label: {
-                        Label("书源管理", systemImage: "network")
-                    }
+                    Button("书源管理", systemImage: "network") { showsSourceManagement = true }
                     if model.state == .searching {
                         Button("停止搜索", systemImage: "stop.fill", role: .destructive) {
                             model.cancel()
@@ -1159,6 +1168,9 @@ struct SearchView: View {
                 .accessibilityLabel("搜索选项")
                 .accessibilityIdentifier("search.options")
             }
+        }
+        .readingNavigationDestination(isPresented: $showsSourceManagement) {
+            SourceManagementView()
         }
         .sheet(isPresented: $showsScope) {
             SearchScopeSheet(
@@ -1301,7 +1313,7 @@ struct SearchView: View {
         SearchStateCard(
             title: "当前范围没有可搜索书源",
             detail: "请启用带搜索规则的书源，或调整当前搜索范围。",
-            systemImage: "network.slash"
+            systemImage: "wifi.slash"
         ) {
             Button("调整范围", systemImage: "scope") { showsScope = true }
                 .readingProminentButtonStyle()
@@ -2086,7 +2098,7 @@ private struct BookmarkReaderDestination: View {
                 } else if let source {
                     ReaderView(book: preparedBook, chapters: chapters, initialIndex: preparedBook.durChapterIndex, source: source)
                 } else {
-                    ReadingUnavailableView("书源不可用", systemImage: "network.slash", description: Text("请先恢复或启用这本书对应的书源。"))
+                    ReadingUnavailableView("书源不可用", systemImage: "wifi.slash", description: Text("请先恢复或启用这本书对应的书源。"))
                 }
             } else if isLoading {
                 ProgressView("正在恢复书签位置…")

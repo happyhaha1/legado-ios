@@ -70,10 +70,17 @@ struct BookSearchServiceTests {
             "exact-high", "exact-tie", "exact-low", "tag-high", "tag-low",
             "contains-high", "contains-low", "other-low", "other-high"
         ])
+        #expect(accumulator.results(keyword: "key", bySourceCount: true).map(\.bookURL) == [
+            "other-high", "tag-high", "exact-high", "exact-tie", "contains-high",
+            "exact-low", "tag-low", "contains-low", "other-low"
+        ])
         var extraOrigin = books[0]
         extraOrigin.origins = ["source-1", "source-2", "source-3"]
         accumulator.add([extraOrigin])
         #expect(accumulator.results(keyword: "key").first?.bookURL == "exact-low")
+        #expect(accumulator.results(keyword: "key", bySourceCount: true).prefix(2).map(\.bookURL) == [
+            "exact-low", "other-high"
+        ])
     }
 
     @Test func exposesEarlierMetadataAndVariablesToLaterSearchFields() async throws {

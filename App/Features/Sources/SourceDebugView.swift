@@ -263,95 +263,25 @@ struct SourceDebugView: View {
     }
 }
 
-@MainActor
-private final class SourceBatchTestModel: ObservableObject {
-    enum Status: Equatable {
-        case waiting
-        case testing
-        case passed(Int)
-        case failed(String)
-    }
-
-    @Published private(set) var statuses: [String: Status] = [:]
-    @Published private(set) var completedCount = 0
-    @Published private(set) var totalCount = 0
-    @Published private(set) var isTesting = false
-    @Published var selectedFailedIDs = Set<String>()
-
-    var failedCount: Int {
-        statuses.values.reduce(into: 0) { count, status in
-            if case .failed = status { count += 1 }
-        }
-    }
-
-    private let service: BookSearchService
-    private var task: Task<Void, Never>?
-
-    init(service: BookSearchService = .init()) {
-        self.service = service
-    }
-
-    deinit { task?.cancel() }
-
-    func start(sources: [BookSource], keyword: String) {
-        stop()
-        let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !keyword.isEmpty, !sources.isEmpty else { return }
-        statuses = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, .waiting) })
-        selectedFailedIDs = []
-        completedCount = 0
-        totalCount = sources.count
-        isTesting = true
-
-        task = Task { [service] in
-            for source in sources.prefix(16) { statuses[source.id] = .testing }
-            var startedCount = min(16, sources.count)
-            for await outcome in service.searchOutcomes(
-                keyword: keyword,
-                sources: sources,
-                maximumConcurrentSources: ApplicationSettingsStore.shared.settings.concurrentSources,
-                includeDisabled: true
-            ) {
-                guard !Task.isCancelled else { return }
-                completedCount += 1
-                if outcome.books.isEmpty {
-                    let message = outcome.diagnostics.first(where: { $0.severity == .error })?.message
-                        ?? "没有搜索到结果"
-                    statuses[outcome.sourceID] = .failed(message)
-                    selectedFailedIDs.insert(outcome.sourceID)
-                } else {
-                    statuses[outcome.sourceID] = .passed(outcome.books.count)
-                }
-                if startedCount < sources.count {
-                    statuses[sources[startedCount].id] = .testing
-                    startedCount += 1
-                }
-            }
-            guard !Task.isCancelled else { return }
-            isTesting = false
-            task = nil
-        }
-    }
-
-    func stop() {
-        task?.cancel()
-        task = nil
-        isTesting = false
-        for (id, status) in statuses where status == .testing || status == .waiting {
-            statuses[id] = .waiting
-        }
-    }
-
-    func toggleSelection(_ sourceID: String) {
-        if !selectedFailedIDs.insert(sourceID).inserted { selectedFailedIDs.remove(sourceID) }
-    }
-}
-
 struct SourceBatchTestView: View {
     private enum CleanupAction: String, Identifiable {
         case disable
         case delete
         var id: String { rawValue }
+    }
+
+    private struct Row: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let hasSearchURL: Bool
+    }
+
+    private struct VisibleKey: Equatable {
+        let catalogRevision: Int
+        let includesDisabled: Bool
+        let onlyShowsFailed: Bool
+        let failedCount: Int
+        let isTesting: Bool
     }
 
     @EnvironmentObject private var library: SourceLibraryModel
@@ -360,15 +290,38 @@ struct SourceBatchTestView: View {
     @State private var includesDisabled = false
     @State private var onlyShowsFailed = false
     @State private var cleanupAction: CleanupAction?
+    @State private var visibleRows: [Row] = []
 
-    private var testedSources: [BookSource] {
-        includesDisabled ? library.sources : library.sources.filter(\.enabled)
+    private var visibleKey: VisibleKey {
+        VisibleKey(
+            catalogRevision: library.catalogRevision,
+            includesDisabled: includesDisabled,
+            onlyShowsFailed: onlyShowsFailed,
+            failedCount: onlyShowsFailed ? model.failedCount : 0,
+            isTesting: onlyShowsFailed ? model.isTesting : false
+        )
     }
 
-    private var visibleSources: [BookSource] {
-        guard onlyShowsFailed else { return testedSources }
-        return testedSources.filter {
-            if case .failed? = model.statuses[$0.id] { return true }
+    private var canStart: Bool {
+        let hasSources = includesDisabled ? !library.sources.isEmpty : library.sources.contains(where: \.enabled)
+        return hasSources && !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func recomputeVisibleRows() {
+        let base = (includesDisabled ? library.sources : library.sources.filter(\.enabled)).map {
+            Row(
+                id: $0.id,
+                name: $0.bookSourceName,
+                hasSearchURL: $0.searchUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            )
+        }
+        guard onlyShowsFailed else {
+            visibleRows = base
+            return
+        }
+        let statuses = model.statuses
+        visibleRows = base.filter {
+            if case .failed? = statuses[$0.id] { return true }
             return false
         }
     }
@@ -385,11 +338,15 @@ struct SourceBatchTestView: View {
                 Text("快速测试以搜索是否能返回结果为准。部分正常书源可能不收录当前关键词，删除前请复核或更换关键词重测。")
             }
 
-            if model.totalCount > 0 {
+            if model.totalCount > 0 || model.skippedCount > 0 {
                 Section {
-                    ProgressView(value: Double(model.completedCount), total: Double(model.totalCount))
+                    if model.totalCount > 0 {
+                        ProgressView(value: Double(model.completedCount), total: Double(model.totalCount))
+                    }
                     HStack {
-                        Text("已完成 \(model.completedCount)/\(model.totalCount)")
+                        Text(model.skippedCount > 0
+                            ? "已完成 \(model.completedCount)/\(model.totalCount) · 跳过 \(model.skippedCount)"
+                            : "已完成 \(model.completedCount)/\(model.totalCount)")
                         Spacer()
                         Text("失败 \(model.failedCount) · 已选 \(model.selectedFailedIDs.count)")
                             .foregroundStyle(model.failedCount == 0 ? Color.secondary : Color.red)
@@ -398,28 +355,34 @@ struct SourceBatchTestView: View {
                 }
             }
 
-            Section("书源") {
-                ForEach(visibleSources) { source in
+            Section("书源（\(visibleRows.count)）") {
+                ForEach(visibleRows) { row in
                     SourceBatchTestRow(
-                        source: source,
-                        status: model.statuses[source.id] ?? .waiting,
-                        selected: model.selectedFailedIDs.contains(source.id),
-                        onToggle: { model.toggleSelection(source.id) }
+                        id: row.id,
+                        name: row.name,
+                        status: model.statuses[row.id] ?? (row.hasSearchURL ? .waiting : .skipped("无搜索规则")),
+                        selected: model.selectedFailedIDs.contains(row.id),
+                        onToggle: { model.toggleSelection(row.id) }
                     )
+                    .equatable()
                 }
             }
         }
         .navigationTitle("书源测试")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { recomputeVisibleRows() }
+        .onChange(of: visibleKey) { _ in recomputeVisibleRows() }
+        .onDisappear { model.stop() }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 if model.isTesting {
                     Button("停止", systemImage: "stop.fill") { model.stop() }
                 } else {
                     Button("开始", systemImage: "play.fill") {
-                        model.start(sources: testedSources, keyword: keyword)
+                        let targetSources = includesDisabled ? library.sources : library.sources.filter(\.enabled)
+                        model.start(sources: targetSources, keyword: keyword)
                     }
-                    .disabled(testedSources.isEmpty || keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!canStart)
                 }
             }
         }
@@ -444,7 +407,7 @@ struct SourceBatchTestView: View {
                     Task {
                         if action == .delete { await library.remove(sourceIDs: ids) }
                         else { await library.setEnabled(false, for: ids) }
-                        model.selectedFailedIDs = []
+                        model.clearSelectedFailedIDs()
                     }
                 },
                 secondaryButton: .cancel()
@@ -453,11 +416,16 @@ struct SourceBatchTestView: View {
     }
 }
 
-private struct SourceBatchTestRow: View {
-    let source: BookSource
+private struct SourceBatchTestRow: View, Equatable {
+    let id: String
+    let name: String
     let status: SourceBatchTestModel.Status
     let selected: Bool
     let onToggle: () -> Void
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.name == rhs.name && lhs.status == rhs.status && lhs.selected == rhs.selected
+    }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -465,7 +433,7 @@ private struct SourceBatchTestRow: View {
                 .foregroundStyle(color)
                 .frame(width: 28)
             VStack(alignment: .leading, spacing: 3) {
-                Text(source.bookSourceName).font(.headline)
+                Text(name).font(.headline)
                 Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
             Spacer()
@@ -485,6 +453,7 @@ private struct SourceBatchTestRow: View {
         case .testing: "正在测试…"
         case .passed(let count): "通过，搜索到 \(count) 条结果"
         case .failed(let message): message
+        case .skipped(let reason): reason
         }
     }
 
@@ -494,12 +463,13 @@ private struct SourceBatchTestRow: View {
         case .testing: "arrow.triangle.2.circlepath"
         case .passed: "checkmark.circle.fill"
         case .failed: "xmark.circle.fill"
+        case .skipped: "minus.circle"
         }
     }
 
     private var color: Color {
         switch status {
-        case .waiting: .secondary
+        case .waiting, .skipped: .secondary
         case .testing: ReadingTheme.accent
         case .passed: .green
         case .failed: .red

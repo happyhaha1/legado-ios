@@ -146,8 +146,14 @@ final class SearchViewModel: ObservableObject {
         }
     }
 
+    var sortsBySourceCount = false {
+        didSet {
+            if sortsBySourceCount != oldValue { publishResults() }
+        }
+    }
+
     private func publishResults() {
-        let values = accumulator.results(keyword: currentKeyword)
+        let values = accumulator.results(keyword: currentKeyword, bySourceCount: sortsBySourceCount)
         let visible = currentPrecision ? values.filter {
             $0.name.localizedCaseInsensitiveContains(currentKeyword)
                 || $0.author.localizedCaseInsensitiveContains(currentKeyword)

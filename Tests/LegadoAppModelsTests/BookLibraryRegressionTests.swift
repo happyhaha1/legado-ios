@@ -17,6 +17,107 @@ struct BookLibraryRegressionTests {
         return (book, chapters)
     }
 
+    @Test func customCoverPersistsWithoutReplacingSourceOrReadingProgress() async {
+        var (book, chapters) = fixture()
+        book.coverUrl = "/original.jpg"
+        let repository = InMemoryBookRepository(books: [book])
+        let model = BookLibraryModel(repository: repository, chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        await model.updateProgress(for: book, chapter: chapters[1], position: 42)
+        var expected = model.books[0]
+        let cover = "data:image/jpeg;base64,Y292ZXI="
+        expected.customCoverUrl = cover
+        #expect(await model.setCustomCover(cover, for: book))
+        await model.load()
+        #expect(model.books == [expected])
+        #expect(model.books.first?.displayCoverURL == cover)
+        #expect(await model.setCustomCover(nil, for: book))
+        expected.customCoverUrl = nil
+        #expect(await repository.load() == [expected])
+        #expect(model.books.first?.displayCoverURL == book.coverUrl)
+    }
+
+    @Test func coverChangeRejectsStaleSourceAndRollsBackFailedWrite() async {
+        let (book, _) = fixture()
+        let model = BookLibraryModel(repository: FailingBookRepository(books: [book]), chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        var stale = book
+        stale.origin = "old"
+        #expect(await model.setCustomCover("cover", for: stale) == false)
+        #expect(model.errorMessage == nil)
+        #expect(await model.setCustomCover("cover", for: book) == false)
+        #expect(model.errorMessage != nil)
+        #expect(model.books == [book])
+    }
+
+    @Test func customCoverPersistsAcrossReloadAndCanBeRestoredToSourceCover() async throws {
+        let (book, _) = fixture()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let databaseURL = directory.appendingPathComponent("books.sqlite")
+        let repository = SQLiteBookRepository(database: try LegadoDatabase(url: databaseURL))
+        try await repository.save([book])
+        let model = BookLibraryModel(repository: repository, chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        let selectedCover = "data:image/jpeg;base64,AA=="
+        #expect(await model.setCustomCover(selectedCover, for: book))
+        #expect(model.books.first?.customCoverUrl == selectedCover)
+        #expect(try await repository.load().first?.customCoverUrl == selectedCover)
+
+        let reopenedRepository = SQLiteBookRepository(database: try LegadoDatabase(url: databaseURL))
+        let restored = BookLibraryModel(repository: reopenedRepository, chapterRepository: InMemoryBookChapterRepository())
+        await restored.load()
+        #expect(restored.books.first?.customCoverUrl == selectedCover)
+        #expect(await restored.setCustomCover(nil, for: book))
+        #expect(try await reopenedRepository.load().first?.customCoverUrl == nil)
+    }
+
+    @Test(arguments: [false, true]) func sourceSwitchKeepsLatestCustomCoverInsteadOfPreparedSnapshot(restoresSourceCover: Bool) async {
+        var (book, chapters) = fixture()
+        book.customCoverUrl = "data:image/jpeg;base64,old"
+        let repository = InMemoryBookRepository(books: [book])
+        let model = BookLibraryModel(repository: repository, chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        let selectedCover = restoresSourceCover ? nil : "data:image/jpeg;base64,new"
+        #expect(await model.setCustomCover(selectedCover, for: book))
+        var replacement = book
+        replacement.bookUrl += "/new-source"
+        replacement.origin = "new-source"
+        let replacementChapters = chapters.map { chapter in
+            var value = chapter
+            value.bookUrl = replacement.bookUrl
+            return value
+        }
+        let report = BookSourceSwitchReport(book: replacement, chapters: replacementChapters, exactChapterMatch: true)
+
+        #expect(await model.commitSourceSwitch(oldBookURL: book.bookUrl, report: report))
+        #expect(model.books.first?.customCoverUrl == selectedCover)
+        #expect(await repository.load().first?.customCoverUrl == selectedCover)
+    }
+
+    @Test func cancelledCustomCoverUpdateDoesNotMutateTheShelf() async {
+        let (book, _) = fixture()
+        let repository = InMemoryBookRepository(books: [book])
+        let model = BookLibraryModel(repository: repository, chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        let saving = Task { @MainActor in
+            await model.setCustomCover("data:image/jpeg;base64,new", for: book)
+        }
+        saving.cancel()
+        #expect(!(await saving.value))
+        #expect(model.books == [book])
+        #expect(await repository.load() == [book])
+    }
+
+    @Test func customCoverUpdateDoesNotInsertUnshelvedPreview() async {
+        let (book, _) = fixture()
+        let repository = InMemoryBookRepository()
+        let model = BookLibraryModel(repository: repository, chapterRepository: InMemoryBookChapterRepository())
+        await model.load()
+        #expect(!(await model.setCustomCover("data:image/jpeg;base64,AA==", for: book)))
+        #expect(await repository.load().isEmpty)
+    }
+
     @Test func readerSettingSavesOnlyChangedFieldAndKeepsCurrentMetadataAndProgress() async {
         let (snapshot, chapters) = fixture()
         var current = snapshot
@@ -127,6 +228,26 @@ struct BookLibraryRegressionTests {
         #expect(model.books.first?.group == 8)
         #expect(model.books.first?.durChapterIndex == 1)
         #expect(model.books.first?.durChapterPos == 77)
+    }
+
+    @Test func directoryRefreshCountsAgainstStoredChaptersAndRemapsSavedPosition() async {
+        let (snapshot, chapters) = fixture()
+        var book = snapshot
+        book.totalChapterNum = 0
+        book.durChapterIndex = 1
+        book.durChapterTitle = chapters[1].title
+        book.durChapterPos = 73
+        let directory = InMemoryBookChapterRepository(values: [book.bookUrl: Array(chapters.prefix(2))])
+        let repository = InMemoryBookRepository(books: [book])
+        let model = BookLibraryModel(repository: repository, chapterRepository: directory)
+        await model.load()
+        let reordered = [chapters[2], chapters[0], chapters[1]]
+        #expect(await model.commitPreparedUpdate(requestedBook: book,
+            report: .init(book: book, chapters: reordered, addedChapterCount: 1)))
+        #expect(model.books.first?.lastCheckCount == 1)
+        #expect(model.books.first?.durChapterIndex == 2)
+        #expect(model.books.first?.durChapterPos == 73)
+        #expect(await repository.load() == model.books)
     }
 
     @Test func delayedOldSourceRefreshCannotOverwriteSameURLSourceSwitchDirectory() async {

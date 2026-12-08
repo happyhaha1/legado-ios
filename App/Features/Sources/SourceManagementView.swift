@@ -17,6 +17,7 @@ struct SourceManagementView: View {
     @State private var isSelecting = false
     @State private var selectedSourceIDs = Set<String>()
     @State private var confirmsBatchDelete = false
+    @State private var showsBatchTest = false
     @AppStorage("bookSourceSort") private var sortMode = "manual"
     @AppStorage("bookSourceSortDescending") private var sortDescending = false
 
@@ -149,6 +150,9 @@ struct SourceManagementView: View {
         .background(ReadingTheme.canvas)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarHidden(false)
+        .readingNavigationDestination(isPresented: $showsBatchTest) {
+            SourceBatchTestView()
+        }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button(isSelecting ? "完成" : "选择") {
@@ -163,11 +167,7 @@ struct SourceManagementView: View {
                     Button("从文件导入", systemImage: "doc.badge.plus", action: presentFileImporter)
                     Button("URL 或粘贴 JSON", systemImage: "link.badge.plus") { showsTextImporter = true }
                     Divider()
-                    NavigationLink {
-                        SourceBatchTestView()
-                    } label: {
-                        Label("测试书源", systemImage: "checkmark.circle.badge.questionmark")
-                    }
+                    Button("测试书源", systemImage: "checkmark.circle") { showsBatchTest = true }
                     Button("管理分组", systemImage: "folder.badge.gearshape") { showsGroupManager = true }
                 }
             }
@@ -363,7 +363,7 @@ private struct SourceRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: source.enabled ? "network" : "network.slash")
+            Image(systemName: source.enabled ? "network" : "wifi.slash")
                 .font(.system(size: 20))
                 .frame(width: 28)
                 .foregroundStyle(.secondary)
@@ -592,12 +592,12 @@ private struct SourceDetailView: View {
                 Text("使用你输入的关键词，逐步验证搜索、详情、目录和正文规则。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
-            if current.loginUrl?.isEmpty == false {
+            if current.offersLogin {
                 Section("账户") {
                     NavigationLink {
                         SourceLoginView(source: current)
                     } label: {
-                        Label("登录此书源", systemImage: "person.badge.key.fill")
+                        Label("登录此书源", systemImage: "key.fill")
                     }
                     Text("登录 Cookie 与阅读请求共享；若书源提供检测脚本，会在页面载入后自动验证。")
                         .font(.footnote).foregroundStyle(.secondary)

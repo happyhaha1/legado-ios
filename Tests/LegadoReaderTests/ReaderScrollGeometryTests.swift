@@ -226,6 +226,161 @@ final class ReaderPagingGeometryTests: XCTestCase {
         XCTAssertTrue(mask.intersection(view.bounds).contains(heading))
     }
 
+    func testCoverTurnIntoIllustratedChapterKeepsPagesAndReadingPositionWhenImageLoads() async throws {
+        let prose = String(repeating: "雨停以后，沿着码头走到灯塔。🌊\n", count: 24)
+        let address = "https://illustration.example/lighthouse.png"
+        let markup = "<img src=\"\(address)\">"
+        let text = prose + markup + "\n" + prose
+        let sourceRange = (text as NSString).range(of: markup)
+        let loading = AsyncStream<Void>.makeStream()
+        defer { loading.continuation.finish() }
+        var page = 1, total = 1, position = 0
+        var ranges: [NSRange] = []
+        var advance = {}
+        let first = pagedReader(text: prose, title: "第一章 雨夜", animation: 0, onReachedEnd: { _ in advance() })
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        let host = UIHostingController(rootView: first)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+        await Task.yield()
+        let view = try XCTUnwrap(findTextView(host.view))
+        let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+        defer { coordinator.invalidate() }
+        var illustrated = pagedReader(text: text, title: "第二章 灯塔", animation: 0, chapterGeneration: 1,
+                                      ranges: Binding(get: { ranges }, set: { ranges = $0 }),
+                                      currentPage: Binding(get: { page }, set: { page = $0 }),
+                                      totalPages: Binding(get: { total }, set: { total = $0 }),
+                                      position: Binding(get: { position }, set: { position = $0 }))
+        illustrated.chapterTurnDirection = 1
+        illustrated.illustrations = [ReaderIllustration(range: sourceRange, address: address)]
+        illustrated.loadIllustration = { url in
+            XCTAssertEqual(url, address)
+            for await _ in loading.stream { break }
+            return UIGraphicsImageRenderer(size: CGSize(width: 80, height: 160)).image {
+                UIColor.red.setFill()
+                $0.fill(CGRect(x: 0, y: 0, width: 80, height: 160))
+            }
+        }
+        advance = { [weak host] in
+            guard let host else { return }
+            host.rootView = illustrated
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+        }
+        let firstLast = try XCTUnwrap(ReaderTextPage.layout(in: view, height: view.bounds.height - 32).last)
+        view.setContentOffset(CGPoint(x: 0, y: firstLast.offset), animated: false)
+        coordinator.turnPage(1)
+        try await Task.sleep(nanoseconds: 350_000_000)
+        XCTAssertTrue(view.text.hasPrefix(illustrated.title))
+        XCTAssertNil(view.layer.animation(forKey: "reader-cover"))
+        XCTAssertEqual(page, 1)
+        XCTAssertFalse(view.panGestureRecognizer.isEnabled)
+        let attachmentRange = (view.text as NSString).range(of: "\u{FFFC}")
+        XCTAssertEqual(attachmentRange.length, 1)
+        let imagePageIndex = try XCTUnwrap(ranges.firstIndex { NSLocationInRange(sourceRange.location, $0) })
+        XCTAssertGreaterThan(imagePageIndex, 0)
+        XCTAssertTrue(NSLocationInRange(NSMaxRange(sourceRange) - 1, ranges[imagePageIndex]))
+        XCTAssertGreaterThan(total, imagePageIndex + 1)
+        for nextPage in 2...(imagePageIndex + 1) {
+            coordinator.turnPage(1)
+            try await Task.sleep(nanoseconds: 350_000_000)
+            XCTAssertEqual(page, nextPage)
+        }
+        XCTAssertEqual(position, ranges[imagePageIndex].location)
+        let before = (page, total, position, view.contentOffset, ranges)
+        loading.continuation.yield()
+        loading.continuation.finish()
+        let glyph = view.layoutManager.glyphRange(forCharacterRange: attachmentRange, actualCharacterRange: nil)
+        let imageRect = view.layoutManager.boundingRect(forGlyphRange: glyph, in: view.textContainer)
+            .offsetBy(dx: view.textContainerInset.left, dy: view.textContainerInset.top - view.contentOffset.y)
+        let viewport = CGRect(origin: .zero, size: view.bounds.size)
+        XCTAssertTrue(viewport.contains(imageRect), "Illustration bounds \(imageRect) at offset \(view.contentOffset)")
+        let screenshot = try await captureIllustration(in: view, at: imageRect, viewport: viewport)
+        let attachedScreenshot = XCTAttachment(image: screenshot)
+        attachedScreenshot.lifetime = .keepAlways
+        add(attachedScreenshot)
+        XCTAssertEqual(page, before.0)
+        XCTAssertEqual(total, before.1)
+        XCTAssertEqual(position, before.2)
+        XCTAssertEqual(view.contentOffset, before.3)
+        XCTAssertEqual(ranges, before.4)
+        coordinator.turnPage(1)
+        try await Task.sleep(nanoseconds: 350_000_000)
+        XCTAssertEqual(page, imagePageIndex + 2)
+        XCTAssertGreaterThanOrEqual(position, NSMaxRange(sourceRange))
+    }
+
+    private func captureIllustration(in view: UITextView, at rect: CGRect, viewport: CGRect) async throws -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: viewport.size, format: format)
+        let pixel = CGRect(x: floor(rect.midX), y: floor(rect.midY), width: 1, height: 1)
+        for _ in 0..<20 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+            let screenshot = renderer.image { _ in view.drawHierarchy(in: viewport, afterScreenUpdates: true) }
+            guard let sample = screenshot.cgImage?.cropping(to: pixel) else { continue }
+            var rgba = [UInt8](repeating: 0, count: 4)
+            rgba.withUnsafeMutableBytes { bytes in
+                CGContext(data: bytes.baseAddress, width: 1, height: 1, bitsPerComponent: 8,
+                          bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.draw(sample, in: CGRect(origin: .zero, size: pixel.size))
+            }
+            if rgba[0] > 220, rgba[1] < 40, rgba[2] < 40 { return screenshot }
+        }
+        return try XCTUnwrap(nil as UIImage?, "Illustration did not appear in the visible page")
+    }
+
+    func testSpreadDoesNotExposeNextPageInShorterLeftColumn() async throws {
+        let paragraph = "风拂过湖面。\n"
+        let markup = "<img src=\"https://illustration.example/lake.png\">"
+        let text = String(repeating: paragraph, count: 8) + markup + "\n" + String(repeating: paragraph, count: 20)
+        var reader = pagedReader(text: text, title: "", animation: 0, spreadGap: 24)
+        reader.illustrations = [ReaderIllustration(range: (text as NSString).range(of: markup),
+                                                   address: "https://illustration.example/lake.png")]
+        reader.loadIllustration = { _ in
+            UIGraphicsImageRenderer(size: CGSize(width: 60, height: 60)).image {
+                UIColor.red.setFill()
+                $0.fill(CGRect(x: 0, y: 0, width: 60, height: 60))
+            }
+        }
+        let host = UIHostingController(rootView: reader.frame(width: 844, height: 580))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 844, height: 619))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+        await Task.yield()
+        let view = try XCTUnwrap(findTextView(host.view))
+        let coordinator = try XCTUnwrap(view.delegate as? ReaderTextView.Coordinator)
+        defer { coordinator.invalidate() }
+
+        let inset = view.textContainerInset
+        let viewportHeight = view.bounds.height - inset.top - inset.bottom
+        let pages = ReaderTextPage.layout(in: view, height: viewportHeight, fitsTrailingLineSpacing: true)
+        let left = try XCTUnwrap(pages.first)
+        let right = try XCTUnwrap(pages.dropFirst().first)
+        let attachment = (view.text as NSString).range(of: "\u{FFFC}")
+        XCTAssertTrue(NSLocationInRange(attachment.location, right.characterRange))
+        let glyph = view.layoutManager.glyphRange(forCharacterRange: attachment, actualCharacterRange: nil)
+        let rect = view.layoutManager.boundingRect(forGlyphRange: glyph, in: view.textContainer)
+        let columnWidth = (view.bounds.width - 24) / 2
+        let leftBottom = inset.top + left.height
+        let nextInk = CGPoint(x: inset.left + rect.midX, y: rect.minY + inset.top + 8)
+        XCTAssertGreaterThan(nextInk.y, leftBottom)
+        XCTAssertLessThan(nextInk.y, inset.top + min(right.height, viewportHeight))
+        let mask = try XCTUnwrap((view.layer.mask as? CAShapeLayer)?.path)
+        XCTAssertTrue(mask.contains(CGPoint(x: nextInk.x, y: leftBottom - 1)))
+        XCTAssertFalse(mask.contains(nextInk), "The left page reveals its neighbor below the last line")
+
+        let visibleImage = rect.offsetBy(dx: columnWidth + 24 + inset.left, dy: inset.top - right.offset)
+        let screenshot = try await captureIllustration(in: view, at: visibleImage, viewport: view.bounds)
+        let attachmentScreenshot = XCTAttachment(image: screenshot)
+        attachmentScreenshot.lifetime = .keepAlways
+        add(attachmentScreenshot)
+    }
+
     func testSpreadPairsAdjacentPagesAndTurnsBySpreads() async throws {
         let text = String(repeating: "完整的文字行不能被页脚遮挡，翻页后也不能只剩半行。English words 与表情🙂。\n", count: 60)
         var ranges: [NSRange] = []

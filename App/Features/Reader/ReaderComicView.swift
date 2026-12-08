@@ -2,6 +2,22 @@ import SwiftUI
 import UIKit
 import ImageIO
 
+enum ReaderImageDecoder {
+    static func thumbnail(_ data: Data, maxPixels: Int) async throws -> UIImage {
+        try Task.checkCancellation()
+        return try await Task.detached(priority: .userInitiated) {
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+                    kCGImageSourceShouldCacheImmediately: true
+                  ] as CFDictionary) else { throw ChapterImageError.emptyImage }
+            return UIImage(cgImage: decoded)
+        }.value
+    }
+}
+
 /// Reusable rows keep long image chapters from retaining every decoded page.
 struct ReaderComicView: UIViewRepresentable {
     let blocks: [ChapterContentBlock]
@@ -137,17 +153,7 @@ struct ReaderComicView: UIViewRepresentable {
             cell.task = Task { [weak self, weak cell] in
                 do {
                     let data = try await ChapterImageLoader().load(address, source: source, book: book, chapter: chapter)
-                    let image = try await Task.detached(priority: .userInitiated) {
-                        try Task.checkCancellation()
-                        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-                              let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                                kCGImageSourceCreateThumbnailWithTransform: true,
-                                kCGImageSourceThumbnailMaxPixelSize: 4096,
-                                kCGImageSourceShouldCacheImmediately: true
-                              ] as CFDictionary) else { throw ChapterImageError.emptyImage }
-                        return UIImage(cgImage: decoded)
-                    }.value
+                    let image = try await ReaderImageDecoder.thumbnail(data, maxPixels: 4096)
                     try Task.checkCancellation()
                     guard let self, let cell else { return }
                     guard self.owner.chapter == chapter else { return }

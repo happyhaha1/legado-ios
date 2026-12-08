@@ -27,3 +27,4 @@ __pycache__/
 *.jks
 *.apk
 *.aab
+.ci/

@@ -16,6 +16,7 @@ struct ReaderView: View {
     @EnvironmentObject private var replaceRules: ReplaceRuleLibraryModel
     @EnvironmentObject private var activity: ReadingActivityModel
     @StateObject private var model: ReaderViewModel
+    private let onFinish: (@MainActor (ReaderViewModel) -> Void)?
     @EnvironmentObject private var notes: BookNotesModel
     private var book: Book { model.book }
     @State private var sourceSwitchBook: Book?
@@ -37,6 +38,8 @@ struct ReaderView: View {
     @State private var readerBrightness = Double(UIScreen.main.brightness)
     @State private var brightnessBeforeReading = Double(UIScreen.main.brightness)
     @State private var tocDescending = false
+    @State private var collapsedEPUBEntries: Set<Int> = []
+    @State private var didFinish = false
     @State private var editedContent = ""
     @State private var contentEditError: String?
     @State private var readerSettingSaveError: String?
@@ -141,7 +144,8 @@ struct ReaderView: View {
     @AppStorage("clickActionBottomRight") private var clickActionBR = 1
 
 
-    init(prepared model: ReaderViewModel) {
+    init(prepared model: ReaderViewModel, onFinish: (@MainActor (ReaderViewModel) -> Void)? = nil) {
+        self.onFinish = onFinish
         _pageAnimation = State(initialValue: model.book.readConfig?.pageAnim.flatMap { $0 >= 0 ? $0 : nil }
             ?? Self.globalPageAnimation())
         let initialDisplay = model.displayPosition(forSourcePosition: model.requestedPosition)
@@ -149,7 +153,9 @@ struct ReaderView: View {
         _model = StateObject(wrappedValue: model)
     }
 
-    init(book: Book, chapters: [BookChapter], initialIndex: Int, source: BookSource) {
+    init(book: Book, chapters: [BookChapter], initialIndex: Int, source: BookSource,
+         onFinish: (@MainActor (ReaderViewModel) -> Void)? = nil) {
+        self.onFinish = onFinish
         _pageAnimation = State(initialValue: book.readConfig?.pageAnim.flatMap { $0 >= 0 ? $0 : nil }
             ?? Self.globalPageAnimation())
         _model = StateObject(wrappedValue: ReaderViewModel(
@@ -160,7 +166,9 @@ struct ReaderView: View {
         ))
     }
 
-    init(book: Book, chapters: [BookChapter], initialIndex: Int) {
+    init(book: Book, chapters: [BookChapter], initialIndex: Int,
+         onFinish: (@MainActor (ReaderViewModel) -> Void)? = nil) {
+        self.onFinish = onFinish
         _pageAnimation = State(initialValue: book.readConfig?.pageAnim.flatMap { $0 >= 0 ? $0 : nil }
             ?? Self.globalPageAnimation())
         _model = StateObject(wrappedValue: ReaderViewModel(
@@ -170,7 +178,9 @@ struct ReaderView: View {
         ))
     }
 
-    init(demoBook book: Book, chapters: [BookChapter], initialIndex: Int, content: String) {
+    init(demoBook book: Book, chapters: [BookChapter], initialIndex: Int, content: String,
+         onFinish: (@MainActor (ReaderViewModel) -> Void)? = nil) {
+        self.onFinish = onFinish
         var readerChapters = chapters
         var readerInitialIndex = initialIndex
         var readerContent = content
@@ -248,7 +258,7 @@ struct ReaderView: View {
             ReaderInteractivePopEnabler(orientation: screenOrientation)
                 .frame(width: 0, height: 0)
         }
-        .statusBarHidden(hideStatusBar || (isDuoNovelWindow && !model.hasImageContent && !showsReaderMenu))
+        .statusBarHidden(hideStatusBar || (isDuoNovelWindow && !usesImageList && !showsReaderMenu))
         .readingHomeIndicatorHidden(hideHomeIndicator)
         .animation(.easeOut(duration: 0.22), value: showsReaderMenu)
         .alert("阅读设置未保存", isPresented: readerSettingErrorPresented(inSettings: false)) {
@@ -292,6 +302,7 @@ struct ReaderView: View {
             UIApplication.shared.isIdleTimerDisabled = false
             if speech.isSpeaking || speech.isPaused { speech.toggle(text: "") }
             saveProgress(immediate: true)
+            finishReading()
             if sessionEPUBMode != .original { activity.cancelReading(book) }
             UIDevice.current.isBatteryMonitoringEnabled = false
             if !followsSystemBrightness {
@@ -395,6 +406,9 @@ struct ReaderView: View {
             await model.prepareContinuousReading(rules: model.usesReplaceRules ? replaceRules.rules : [])
         }
         .task { await loadHTTPEngines() }
+        .task(id: model.book.bookUrl) {
+            if isLocalEPUB { await model.prepareEPUBHierarchy() }
+        }
         .task {
             let storedImage = await Task.detached(priority: .utility) { ReaderBackgroundStore.load() }.value
             if !Task.isCancelled, backgroundImage == nil { backgroundImage = storedImage }
@@ -477,7 +491,7 @@ struct ReaderView: View {
     @ViewBuilder private var readerChrome: some View {
         if #available(iOS 27.1, *), !ReadingCompatibility.usesLegacyUI {
             Group {
-                if model.hasImageContent {
+                if usesImageList {
                     readerCanvas.readerWindowLayout(showsControls: showsReaderMenu) { readerProgressPanel }
                 } else {
                     DuoNovelReaderWindow(mode: duoNovelPageMode, allowsSpread: pageAnimation != 3,
@@ -829,8 +843,12 @@ struct ReaderView: View {
         .accessibilityIdentifier("reader.chapterEndComments")
     }
 
+    private var usesImageList: Bool {
+        model.hasImageContent && (pageAnimation == 3 || model.imageSource.bookSourceType == 2)
+    }
+
     @ViewBuilder private func readerSurface(spreadGap: CGFloat?) -> some View {
-        if model.hasImageContent, let chapter = model.currentChapter {
+        if usesImageList, let chapter = model.currentChapter {
             VStack(spacing: 0) {
                 ReaderComicView(blocks: model.displayImageBlocks, source: model.imageSource, book: model.book, chapter: chapter,
                     background: activeBackgroundImage == nil ? resolvedStyle.background : .clear,
@@ -1002,6 +1020,18 @@ struct ReaderView: View {
             onChapterTurnConsumed: { pendingChapterTurn = 0 }
         )
         configuration.spreadGap = spreadGap
+        if model.hasImageContent, !usesImageList, let chapter = model.currentChapter {
+            configuration.illustrations = model.displayImageBlocks.compactMap { block in
+                guard case let .image(address) = block.content else { return nil }
+                return ReaderIllustration(range: block.range, address: address)
+            }
+            let source = model.imageSource
+            let book = model.book
+            configuration.loadIllustration = { address in
+                let data = try await ChapterImageLoader().load(address, source: source, book: book, chapter: chapter)
+                return try await ReaderImageDecoder.thumbnail(data, maxPixels: 1536)
+            }
+        }
         configuration.pageTurnSurface = pageTurnSurface
         configuration.pageBackgroundImage = activeBackgroundImage
         configuration.pagePaperColor = UIColor(backgroundColor)
@@ -1319,7 +1349,7 @@ struct ReaderView: View {
                 activeSheet = .autoRead
             }
         }
-        .disabled(model.hasImageContent)
+        .disabled(usesImageList)
         Divider()
         Button(resolvedStyle.id == "night" ? "切换为日间" : "切换为夜间", systemImage: resolvedStyle.id == "night" ? "sun.max" : "moon") {
             toggleNightTheme()
@@ -1590,7 +1620,7 @@ struct ReaderView: View {
                     Toggle("两端对齐", isOn: $fullJustify)
                 }
 
-                if isDuoNovelWindow && !model.hasImageContent {
+                if isDuoNovelWindow && !usesImageList {
                     Section("阅读布局") {
                         Picker("单双栏", selection: $duoNovelPageMode) {
                             ForEach(DuoNovelPageMode.allCases, id: \.self) { mode in
@@ -2205,8 +2235,9 @@ struct ReaderView: View {
 
     private var tableOfContents: some View {
         ReaderTableOfContents(
-            directory: model.directory, currentIndex: model.currentIndex, bookTitle: book.name,
-            bookURL: model.book.bookUrl, sourceID: model.onlineSourceID, cache: model.chapterCache, descending: $tocDescending
+            directory: model.directory, hierarchy: model.epubHierarchy, currentIndex: model.currentIndex, bookTitle: book.name,
+            bookURL: model.book.bookUrl, sourceID: model.onlineSourceID,
+            cache: model.chapterCache, descending: $tocDescending, collapsed: $collapsedEPUBEntries
         ) { index in
             if index != model.currentIndex { navigate(to: index) }
             showsTableOfContents = false
@@ -2384,6 +2415,22 @@ struct ReaderView: View {
             DispatchQueue.main.async {
                 if model.chapterLoadGeneration == generation { readerJumpPosition = displayTarget }
             }
+        }
+    }
+
+    /// Hands control back to the presenter once the exit progress write has landed.
+    /// Runs even when `saveProgress` bails out (restore in progress, no loaded chapter):
+    /// a restore that starts during the write drops the callback, and `didFinish`
+    /// keeps it single-shot.
+    private func finishReading() {
+        guard let onFinish, !didFinish else { return }
+        didFinish = true
+        let save = progressSaveTask
+        let restoreGeneration = BackupRuntimeState.generation
+        Task { @MainActor in
+            await save?.value
+            guard restoreGeneration == BackupRuntimeState.generation else { return }
+            onFinish(model)
         }
     }
 

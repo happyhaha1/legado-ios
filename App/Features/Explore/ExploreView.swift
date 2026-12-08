@@ -331,6 +331,7 @@ private struct ExploreHeaderWave: Shape {
 
 private struct ExploreSourceView: View {
     @StateObject private var model: ExploreSourceViewModel
+    @State private var showsSourceLogin = false
 
     init(source: BookSource) {
         _model = StateObject(wrappedValue: ExploreSourceViewModel(
@@ -359,6 +360,24 @@ private struct ExploreSourceView: View {
         .background(ReadingTheme.canvas)
         .navigationTitle(model.source.bookSourceName)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if model.source.offersLogin {
+                    Button("书源登录", systemImage: "person.crop.circle") { showsSourceLogin = true }
+                }
+            }
+        }
+        .sheet(isPresented: $showsSourceLogin) {
+            ReadingNavigationStack { SourceLoginView(source: model.source) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .sourceLoginUpdated)) { notification in
+            guard !BackupRuntimeState.isRestoring, notification.object as? String == model.source.id else { return }
+            let generation = BackupRuntimeState.generation
+            Task {
+                guard !BackupRuntimeState.isRestoring, generation == BackupRuntimeState.generation else { return }
+                await model.reload()
+            }
+        }
         .task { await model.load() }
         .refreshable { await model.reload() }
     }

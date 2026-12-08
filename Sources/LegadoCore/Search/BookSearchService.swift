@@ -105,7 +105,7 @@ public struct BookSearchAccumulator: Sendable {
         }
     }
 
-    public func results(keyword: String) -> [SearchBook] {
+    public func results(keyword: String, bySourceCount: Bool = false) -> [SearchBook] {
         var buckets = Array(repeating: [SearchBook](), count: 4)
         for book in books {
             let rank: Int
@@ -125,7 +125,10 @@ public struct BookSearchAccumulator: Sendable {
                 return $0.offset < $1.offset
             }.map(\.element)
         }
-        return buckets.flatMap { $0 }
+        let ranked = buckets.flatMap { $0 }
+        guard bySourceCount else { return ranked }
+        // Swift's stable sort keeps the default ranking when counts are equal.
+        return ranked.sorted { $0.origins.count > $1.origins.count }
     }
 }
 
@@ -177,7 +180,12 @@ public struct BookSearchService: Sendable {
         sources: [BookSource],
         maximumConcurrentSources: Int = ApplicationSettingsStore.shared.settings.concurrentSources,
         includeDisabled: Bool = false,
-        preferredSourceIDs: Set<String> = []
+        preferredSourceIDs: Set<String> = [],
+        maximumConcurrentComplexSources: Int = 4,
+        maximumItemsPerSource: Int = 200,
+        maximumResponseBytes: Int = 8 * 1_024 * 1_024,
+        recordHistory: Bool = true,
+        onSourceStarted: (@Sendable (String) -> Void)? = nil
     ) -> AsyncStream<SourceSearchOutcome> {
         var seen = Set<String>()
         let enabled = sources.filter { (includeDisabled || $0.enabled) && $0.searchUrl?.isEmpty == false && seen.insert($0.id).inserted }
@@ -191,7 +199,7 @@ public struct BookSearchService: Sendable {
                 let ordered = await history.ordered(enabled, preferred: preferredSourceIDs)
                 await withTaskGroup(of: SourceSearchOutcome.self) { group in
                     var complexRunning = 0
-                    let complexLimit = min(concurrency, 4)
+                    let complexLimit = min(concurrency, max(maximumConcurrentComplexSources, 1))
                     func isComplex(_ source: BookSource) -> Bool {
                         let template = (source.searchUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                         return template.hasPrefix("@js:") || template.hasPrefix("<js>") || template.contains("webview") || template.contains("webjs")
@@ -216,8 +224,11 @@ public struct BookSearchService: Sendable {
                             normalIndex += 1
                         }
                         group.addTask {
-                            await search(keyword: keyword, page: page, source: source,
-                                         timeoutLimit: enabled.count > 1 ? 8 : 30)
+                            onSourceStarted?(source.id)
+                            return await search(keyword: keyword, page: page, source: source,
+                                                timeoutLimit: enabled.count > 1 ? 8 : 30,
+                                                maximumItemsPerSource: maximumItemsPerSource,
+                                                maximumResponseBytes: maximumResponseBytes)
                         }
                         return true
                     }
@@ -228,7 +239,7 @@ public struct BookSearchService: Sendable {
                             group.cancelAll()
                             break
                         }
-                        await history.record(outcome)
+                        if recordHistory { await history.record(outcome) }
                         continuation.yield(outcome)
                         _ = enqueue()
                     }
@@ -247,18 +258,28 @@ public struct BookSearchService: Sendable {
         await search(keyword: keyword, page: page, source: source, timeoutLimit: 30)
     }
 
-    private func search(keyword: String, page: Int, source: BookSource, timeoutLimit: TimeInterval) async -> SourceSearchOutcome {
+    private func search(
+        keyword: String, page: Int, source: BookSource, timeoutLimit: TimeInterval,
+        maximumItemsPerSource: Int = 200, maximumResponseBytes: Int = 8 * 1_024 * 1_024
+    ) async -> SourceSearchOutcome {
         guard let template = source.searchUrl else {
             return failure(source, code: "search.configuration", message: "书源缺少搜索地址或规则")
         }
         let rules = source.ruleSearch ?? .init()
         do {
+            let cancellation = RuleExecutionCancellation()
             var prepared = try await RuleExecutionWorker.run {
-                let headers = try BookSourceHeaderResolver().resolve(source)
-                return try urlBuilder.prepare(template, context: .init(key: keyword, page: page, source: source),
+                let headers = try BookSourceHeaderResolver().resolve(
+                    source, cancellation: cancellation, requestTimeout: timeoutLimit
+                )
+                var context = URLTemplateContext(key: keyword, page: page, source: source)
+                context.cancellation = cancellation
+                context.requestTimeout = timeoutLimit
+                return try urlBuilder.prepare(template, context: context,
                                               baseURL: URL(string: source.bookSourceUrl), defaultHeaders: headers)
             }
             if timeoutLimit < 30 { prepared.retry = min(prepared.retry, 1) }
+            prepared.maximumResponseBytes = maximumResponseBytes
             // respondTime is the last measured source-check duration used for
             // sorting. A previously fast response is not a request deadline.
             let timeout = timeoutLimit
@@ -273,10 +294,15 @@ public struct BookSearchService: Sendable {
             )
             let detailService = NetworkBookService(engine: engine)
             let detailURL = response.finalURL == prepared.url ? prepared.resolvedRuleURL : response.finalURL.absoluteString
-            func detailOutcome(variables: [String: String]) async -> SourceSearchOutcome {
-                await detailService.analyzeSearchDetail(
+            func detailOutcome(
+                variables: [String: String],
+                predecoded: (text: String, json: JSONValue?)? = nil
+            ) async -> SourceSearchOutcome {
+                var detailContext = RuleExecutionContext(variables: variables, key: keyword, page: page)
+                detailContext.requestTimeout = timeoutLimit
+                return await detailService.analyzeSearchDetail(
                     response: response, bookURL: detailURL, source: source,
-                    context: .init(variables: variables, key: keyword, page: page)
+                    context: detailContext, predecoded: predecoded
                 )
             }
             if let pattern = source.bookUrlPattern, !pattern.isEmpty {
@@ -288,6 +314,14 @@ public struct BookSearchService: Sendable {
             let listRule = rules.bookList ?? ""
             let root = response.decodedJSON
             let body = response.decodedText
+            var listContext = RuleExecutionContext(
+                variables: response.requestVariables,
+                baseURL: response.finalURL.absoluteString,
+                key: keyword,
+                page: page,
+                source: source
+            )
+            listContext.requestTimeout = timeoutLimit
             let listEvaluation = if listRule.isEmpty {
                 RuleEvaluation(variables: response.requestVariables)
             } else if let root {
@@ -295,7 +329,7 @@ public struct BookSearchService: Sendable {
                     listRule.trimmingListPrefix,
                     in: root,
                     listMode: true,
-                    context: .init(variables: response.requestVariables, baseURL: response.finalURL.absoluteString, key: keyword, page: page, source: source)
+                    context: listContext
                 )
             } else {
                 await engine.evaluate(
@@ -303,19 +337,25 @@ public struct BookSearchService: Sendable {
                     inText: body,
                     baseURL: response.finalURL.absoluteString,
                     listMode: true,
-                    context: .init(variables: response.requestVariables, key: keyword, page: page, source: source)
+                    context: listContext
                 )
             }
             var diagnostics = listEvaluation.diagnostics
             let items = listEvaluation.listItems(rule: listRule.trimmingListPrefix)
             if items.isEmpty, source.bookUrlPattern?.isEmpty != false,
                !diagnostics.contains(where: { $0.severity == .error }) {
-                var outcome = await detailOutcome(variables: listEvaluation.variables)
+                var outcome = await detailOutcome(
+                    variables: listEvaluation.variables, predecoded: (body, root)
+                )
                 outcome.diagnostics = diagnostics + outcome.diagnostics
                 return outcome
             }
+            let itemLimit = max(maximumItemsPerSource, 1)
+            let orderedItems = listRule.hasPrefix("-")
+                ? Array(items.reversed().prefix(itemLimit))
+                : Array(items.prefix(itemLimit))
             var books: [SearchBook] = []
-            for item in items {
+            for item in orderedItems {
                 try Task.checkCancellation()
                 let fields = await evaluateFields(
                     rules,
@@ -348,7 +388,6 @@ public struct BookSearchService: Sendable {
                 book.variables = fields.variables
                 books.append(book)
             }
-            if listRule.hasPrefix("-") { books.reverse() }
             var seenURLs = Set<String>()
             let unique = books.filter { seenURLs.insert($0.bookURL).inserted }
             return .init(sourceID: source.id, books: unique, diagnostics: diagnostics)
