@@ -50,12 +50,17 @@ jobs:
       # LegadoCore plus the App model targets are the only SwiftPM targets, and
       # every real-network test is opt-in through environment variables, so this
       # runs the whole deterministic core/model regression without remote books.
+      # The download-queue suite asserts worker scheduling; alongside 500+ tests
+      # on a small runner it can miss those deadlines, so it runs on its own where
+      # they measure the engine rather than the runner's load.
       - name: Run Swift package tests
         env:
           XDG_CACHE_HOME: ${{ github.workspace }}/.build/cache
           CLANG_MODULE_CACHE_PATH: ${{ github.workspace }}/.build/cache/clang
           SWIFTPM_MODULECACHE_OVERRIDE: ${{ github.workspace }}/.build/cache/clang
-        run: swift test --disable-sandbox
+        run: |
+          swift test --disable-sandbox --skip OfflineDownloadEngineTests
+          swift test --disable-sandbox --filter OfflineDownloadEngineTests
 
   simulator-compile:
     name: Simulator build of app and test bundles

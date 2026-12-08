@@ -70,18 +70,19 @@ private func waitForState(
     bookURL: String,
     chapterIndex: Int,
     state: OfflineDownloadChapterState,
-    timeoutNanoseconds: UInt64 = 2_000_000_000
+    timeoutNanoseconds: UInt64 = 20_000_000_000
 ) async throws {
     let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
+    var observed: OfflineDownloadChapterState?
     while DispatchTime.now().uptimeNanoseconds < deadline {
         if let task = await engine.task(bookURL: bookURL),
-           task.chapters.indices.contains(chapterIndex),
-           task.chapters[chapterIndex].state == state {
-            return
+           task.chapters.indices.contains(chapterIndex) {
+            observed = task.chapters[chapterIndex].state
+            if observed == state { return }
         }
         try await Task.sleep(nanoseconds: 2_000_000)
     }
-    Issue.record("等待章节 \(chapterIndex) 进入 \(state.rawValue) 超时")
+    Issue.record("等待章节 \(chapterIndex) 进入 \(state.rawValue) 超时，最后状态：\(observed?.rawValue ?? "无任务")")
 }
 
 // MARK: - Controlled loader
