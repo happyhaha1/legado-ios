@@ -361,3 +361,32 @@ private func resourceLimitCode(_ error: Error) -> String? {
         #expect(resourceLimitCode(error) == "rule.resource_limit")
     }
 }
+
+@Test func ignoresTimeWaitedOutsideTheScript() throws {
+    let context = try makeContext()
+    let budget = try makeBudget(context: context, steps: 1_000_000, duration: 0.2)
+
+    // A loaded machine or a native bridge can hold the thread far longer than
+    // the budget without the script burning any CPU.
+    Thread.sleep(forTimeInterval: 0.35)
+
+    let prepared = try budget.prepare("1 + 1")
+    try budget.check()
+    #expect(context.evaluateScript(prepared)?.toInt32() == 2)
+}
+
+@Test func stopsScriptsThatBurnPastTheDeadline() throws {
+    let context = try makeContext()
+    let budget = try makeBudget(context: context, steps: 1_000_000_000, duration: 0.2)
+    let prepared = try budget.prepare("for (;;) {}")
+
+    _ = context.evaluateScript(prepared)
+
+    do {
+        try budget.check()
+        Issue.record("expected a CPU-burning script to trip the deadline")
+    } catch {
+        #expect(resourceLimitCode(error) == "rule.resource_limit")
+        #expect((error as? RuleEngineError)?.diagnostic.message.contains("JavaScript 执行超时") == true)
+    }
+}

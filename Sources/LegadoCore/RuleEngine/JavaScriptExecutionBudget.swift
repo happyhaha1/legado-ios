@@ -24,6 +24,11 @@ private struct InstrumentationPlan: Sendable {
 /// `with` proxy that answers every name cannot hide it. The budget is sticky:
 /// once a script exhausts its steps or deadline, `check()` reports the failure
 /// even if the script caught the JavaScript-level error.
+///
+/// The deadline counts CPU time burned by the evaluating thread, not wall time.
+/// A rule that waits in a native bridge (network, refresh) or that the scheduler
+/// starves on a loaded machine has not spent its execution budget; runaway
+/// scripts still burn CPU and trip the deadline.
 final class JavaScriptExecutionBudget {
     static let defaultMaximumDuration: TimeInterval = 30
     static let defaultMaximumSteps: Int = 20_000_000
@@ -74,7 +79,21 @@ final class JavaScriptExecutionBudget {
         self.cancellationCheck = cancellationCheck
         self.maximumDuration = maximumDuration
         self.maximumSteps = maximumSteps
-        self.startedAt = ProcessInfo.processInfo.systemUptime
+        self.startedAt = Self.threadCPUTime()
+    }
+
+    private var deadlineExceeded: Bool {
+        Self.threadCPUTime() - startedAt >= maximumDuration
+    }
+
+    /// CPU time consumed by the evaluating thread. Wall time spent blocked in a
+    /// native bridge or waiting for a core under load is not script execution.
+    private static func threadCPUTime() -> TimeInterval {
+        var time = timespec()
+        guard clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) == 0 else {
+            return ProcessInfo.processInfo.systemUptime
+        }
+        return TimeInterval(time.tv_sec) + TimeInterval(time.tv_nsec) / 1_000_000_000
     }
 
     /// Returns the source with loop and function-entry guards installed.
@@ -97,7 +116,7 @@ final class JavaScriptExecutionBudget {
         if let failure = exhaustion {
             throw mappedError(failure)
         }
-        if ProcessInfo.processInfo.systemUptime - startedAt >= maximumDuration {
+        if deadlineExceeded {
             let failure = Exhaustion.deadline
             exhaustion = failure
             throw mappedError(failure)
@@ -173,7 +192,7 @@ final class JavaScriptExecutionBudget {
         if exhaustion != nil {
             return false
         }
-        if ProcessInfo.processInfo.systemUptime - startedAt >= maximumDuration {
+        if deadlineExceeded {
             exhaustion = .deadline
             return false
         }
@@ -231,7 +250,7 @@ final class JavaScriptExecutionBudget {
         if exhaustion != nil {
             return "JavaScript 执行预算已耗尽"
         }
-        if ProcessInfo.processInfo.systemUptime - startedAt >= maximumDuration {
+        if deadlineExceeded {
             exhaustion = .deadline
             return "JavaScript 执行超时"
         }
