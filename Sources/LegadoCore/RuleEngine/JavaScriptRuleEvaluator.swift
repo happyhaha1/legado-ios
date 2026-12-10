@@ -730,6 +730,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
             (function () {
               if (java.__browse) {
                 java.startBrowser = function (url, title) { java.__browse(String(url), String(title || ''), false); };
+                java.openUrl = function (url) { java.startBrowser(String(url), ''); };
                 java.startBrowserAwait = function (url, title) {
                   var page = java.__browse(String(url), String(title || ''), true);
                   return responseOf({code: Number(page.status || 0), bodyText: page.body || '',
