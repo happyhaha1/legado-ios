@@ -505,6 +505,12 @@ public struct JavaScriptRuleEvaluator: Sendable {
                   value: function () { return nativeStringify(this); }
                 });
               }
+              if (typeof result === 'string' && /^\\s*</.test(result) &&
+                  typeof java !== 'undefined' && typeof java.__useHTMLElementAPI === 'function') {
+                // Element rules bind result as a Jsoup Element upstream, so
+                // sources call result.select/text/attr straight away.
+                java.__useHTMLElementAPI();
+              }
               JSON.parse = function (value) {
                 if (typeof value !== 'string') return value;
                 var text = value;
@@ -610,6 +616,17 @@ public struct JavaScriptRuleEvaluator: Sendable {
                 }
             }
         )
+    }
+
+    private static func unwrappingHTMLElements(_ value: Any?) -> Any? {
+        if let array = value as? [Any] {
+            return array.map { unwrappingHTMLElements($0) }
+        }
+        if let dictionary = value as? [String: Any] {
+            if let html = dictionary["__legadoHTML"] as? String { return html }
+            return dictionary.mapValues { unwrappingHTMLElements($0) }
+        }
+        return value
     }
 
     private func installCookie(in context: JSContext) {
@@ -997,10 +1014,32 @@ public struct JavaScriptRuleEvaluator: Sendable {
               }
               function listOf(values) {
                 if (!Array.isArray(values)) return values;
+                function textOf(item) { return item && typeof item.text === 'function' ? item.text() : String(item == null ? '' : item); }
                 Object.defineProperties(values, {
                   get: {value: function (index) { return this[index]; }},
                   size: {value: function () { return this.length; }},
-                  isEmpty: {value: function () { return this.length === 0; }}
+                  isEmpty: {value: function () { return this.length === 0; }},
+                  // Jsoup's Elements API, which book sources call directly on
+                  // select results (`result.select('span').text()`).
+                  text: {value: function () {
+                    return this.map(function (item) { return textOf(item); }).filter(function (text) { return text !== ''; }).join(' ');
+                  }},
+                  ownText: {value: function () { return this.text(); }},
+                  eachText: {value: function () { return this.map(function (item) { return textOf(item); }); }},
+                  outerHtml: {value: function () { return this.map(function (item) {
+                    return item && typeof item.outerHtml === 'function' ? item.outerHtml() : textOf(item);
+                  }).join('\\n'); }},
+                  first: {value: function () { return this[0]; }},
+                  last: {value: function () { return this[this.length - 1]; }},
+                  attr: {value: function (name) {
+                    for (var i = 0; i < this.length; i++) {
+                      var item = this[i];
+                      var value = item && typeof item.attr === 'function' ? item.attr(name) : '';
+                      if (value) return value;
+                    }
+                    return '';
+                  }},
+                  hasAttr: {value: function (name) { return this.attr(name) !== ''; }}
                 });
                 return values;
               }
@@ -1016,6 +1055,7 @@ public struct JavaScriptRuleEvaluator: Sendable {
                   text: function () { return extractRule('@CSS:@text', this, 'string', false); },
                   ownText: function () { return extractRule('@CSS:@ownText', this, 'string', false); },
                   attr: function (name) { return extractRule('@CSS:@' + String(name), this, 'string', false); },
+                  hasAttr: function (name) { return this.attr(name) !== ''; },
                   select: function (rule) { return elementOf(extractRule('@CSS:' + rule, this, 'elements', false)); }
                 };
               }
@@ -1025,7 +1065,13 @@ public struct JavaScriptRuleEvaluator: Sendable {
               };
               java.getStringList = function (rule, content, isUrl) { return listOf(extractRule(rule, content, 'strings', isUrl)); };
               java.getElement = function (rule, content) { return elementOf(extractRule(rule, content, 'element', false)); };
-              java.getElements = function (rule, content) { return elementOf(extractRule(rule, content, 'elements', false)); };
+              java.getElements = function (rule, content) {
+                var values = extractRule(rule, content, 'elements', false);
+                // List items stay HTML strings: they answer the same Jsoup calls
+                // through String.prototype and survive the JSON bridge as-is.
+                // Regex captures keep their nested arrays.
+                return listOf(Array.isArray(values) ? values : []);
+              };
               java.head = function (url, headers, timeout) {
                 return responseOf(java.__directRequest('HEAD', String(url), null, headers || {}, timeout));
               };
@@ -1054,6 +1100,28 @@ public struct JavaScriptRuleEvaluator: Sendable {
                 });
               };
               java.clearTtsCache = function () { return true; };
+              // Sources run the same Jsoup-style calls on `result` itself, which
+              // the reference engine binds as a Jsoup Element. HTML strings keep
+              // their String identity (unlike an elementOf wrapper) so rules that
+              // still call String methods on them keep working.
+              java.__useHTMLElementAPI = function () {
+                if (String.prototype.__legadoElementAPI) return;
+                ['select', 'text', 'ownText', 'attr', 'hasAttr', 'outerHtml'].forEach(function (name) {
+                  Object.defineProperty(String.prototype, name, {
+                    configurable: true,
+                    writable: true,
+                    value: function () {
+                      var wrapper = elementOf(String(this));
+                      if (typeof wrapper !== 'object') return name === 'select' ? listOf([]) : name === 'hasAttr' ? false : '';
+                      return wrapper[name].apply(wrapper, arguments);
+                    }
+                  });
+                });
+                Object.defineProperty(String.prototype, '__legadoElementAPI', {value: true, configurable: true});
+              };
+              // Sources call these on `result` and on element lists, so they are
+              // installed for every evaluation rather than on demand.
+              java.__useHTMLElementAPI();
             })();
             """)
     }

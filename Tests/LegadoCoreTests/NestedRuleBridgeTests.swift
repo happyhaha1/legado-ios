@@ -70,6 +70,30 @@ struct NestedRuleBridgeTests {
         #expect(result.value.stringValue == "2|Two|2|/two|One|JSON|object|ab,a,b")
     }
 
+    // Sources such as 小黄书(聚合) call Jsoup element methods on `result`
+    // itself; the reference engine binds it as an Element, we bind HTML text.
+    @Test func htmlResultKeepsStringIdentityAndAnswersJsoupElementCalls() throws {
+        let card = #"<a href="/movie/123"><img src="https://img.test/c.webp" alt="封面"><span class="cover-pill">人妻</span><span class="line-clamp-1">标题</span><span class="line-clamp-2">简介</span><span class="mt-2 text-xs"><span>连载</span><span>作者甲</span></span></a>"#
+        let result = try JavaScriptRuleEvaluator().evaluate(script: """
+            var name = String(result.select('span.line-clamp-1').text());
+            var intro = String(result.select('span.line-clamp-2').text());
+            var cover = String(result.select('img').attr('src'));
+            var url = String(result.attr('href'));
+            var pills = result.select('span.cover-pill');
+            var kind = pills.size() > 0 ? String(pills.get(0).text()).trim() : '';
+            var spans = result.select('span.mt-2.text-xs > span');
+            var author = '';
+            for (var i = 0; i < spans.size(); i++) {
+              var t = String(spans.get(i).text()).trim();
+              if (t && t !== '连载') { author = t; break; }
+            }
+            var stringy = typeof result.replace('movie', 'm') === 'string';
+            var plain = String('no markup').select('span').size();
+            [name, intro, cover, url, kind, author, stringy, String(result).indexOf('<a href') === 0, plain].join('|')
+            """, result: .string(card), executionContext: .init(baseURL: "https://xchina.co/"))
+        #expect(result.value.stringValue == "标题|简介|https://img.test/c.webp|/movie/123|人妻|作者甲|true|true|0")
+    }
+
     @Test func everyNestedEntryReturnsVariableAndArticleUpdates() throws {
         for method in ["getString", "getStringList", "getElement", "getElements"] {
             let result = try JavaScriptRuleEvaluator().evaluate(script: """
